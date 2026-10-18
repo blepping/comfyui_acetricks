@@ -184,7 +184,8 @@ tokenizer_guide_parameters:
     # Negative values mean no restriction.
     k_max: -1
     # Same options as the schedule parameter below. Schedule scaling applies to the spread
-    # between k_start and k_end.
+    # between k_start and k_end. Note that the effect of scaling is basically the inverse of
+    # the guidance blend: Higher top-K means less conformance to the tokenizer audio logits.
     k_schedule: null
     k_schedule_power: 1.0
     # When non-zero, will align the top guide logit with the YuE2 LLM's logits.

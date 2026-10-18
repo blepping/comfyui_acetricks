@@ -211,6 +211,7 @@ class MERT2TokenizerAudioEncoderModel(audio_encoders.AudioEncoderModel):
         window_size: float = 512.0,
         overlap_size: float = 0.0,
         lookahead_size: float = 0.0,
+        use_log_softmax: bool = True,
         eps: float | None = None,
     ) -> tuple[torch.Tensor, list[TokenizerTopK]]:
         tokenizer_head = self.model.tokenizer_head
@@ -244,8 +245,9 @@ class MERT2TokenizerAudioEncoderModel(audio_encoders.AudioEncoderModel):
             tokens_list.append(codes)
             if save_topk < 1:
                 continue
-            logits = nn.functional.log_softmax(logits, dim=-1)
-            logits -= logits.min(dim=-1, keepdim=True).values
+            if use_log_softmax:
+                logits = nn.functional.log_softmax(logits, dim=-1)
+                logits -= logits.min(dim=-1, keepdim=True).values
             tk_vals, tk_idxs = torch.topk(logits, k=save_topk, dim=-1)
             topk_list.append(
                 TokenizerTopK(
