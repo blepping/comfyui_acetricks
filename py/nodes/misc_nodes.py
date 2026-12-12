@@ -4,88 +4,87 @@ import torch
 
 from ..ace_utils import LATENT_TIME_MULTIPLIER, LATENT_TIME_MULTIPLIER_15
 from ..utils import parse_audio_codes
+from ._types import IO, schema
 
 
-class TimeOffsetNode:
-    DESCRIPTION = "Can be used to calculate an offset into an ACE-Steps 1.0 latent given a time in seconds."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("INT", "FLOAT")
+class TimeOffsetNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="Time Offset",
+            description="Can be used to calculate an offset into an ACE-Step 1.0 latent given a time in seconds.",
+            inputs=[
+                IO.Float.Input(
+                    "seconds",
+                    default=0.0,
+                    min=0.0,
+                    step=0.01,
+                ),
+                IO.Combo.Input(
+                    "model_type",
+                    options=["ACE 1.0", "ACE 1.5"],
+                    default="ACE 1.0",
+                    optional=True,
+                ),
+            ],
+            outputs=[IO.Int.Output(), IO.Float.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "seconds": ("FLOAT", {"default": 0.0, "min": 0.0}),
-            },
-            "optional": {
-                "model_type": (("ACE 1.0", "ACE 1.5"), {"default": "ACE 1.0"}),
-            },
-        }
-
-    @classmethod
-    def go(cls, *, seconds: float, model_type: str | None = None) -> tuple[int, float]:
+    def execute(cls, *, seconds: float, model_type: str | None = None) -> IO.NodeOutput:
         time_multiplier = (
             LATENT_TIME_MULTIPLIER_15
             if model_type != "ACE 1.0"
             else LATENT_TIME_MULTIPLIER
         )
         offset = seconds * time_multiplier
-        return (int(offset), offset)
+        return IO.NodeOutput(int(offset), offset)
 
 
-class MaskNode:
-    DESCRIPTION = "Can be used to create a mask based on time and frequency bands"
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("MASK",)
+class MaskNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="Mask",
+            description="Can be used to create a mask based on time and frequency bands",
+            inputs=[
+                IO.Float.Input("seconds", default=120.0, min=1.0, step=0.01),
+                IO.Float.Input(
+                    "start_time",
+                    default=0.0,
+                    min=-99999.0,
+                    step=0.01,
+                    tooltip="Negative values count from the end.",
+                ),
+                IO.Float.Input(
+                    "end_time",
+                    default=-1.0,
+                    min=-99999.0,
+                    step=0.01,
+                    tooltip="Negative values count from the end.",
+                ),
+                IO.Int.Input(
+                    "start_freq",
+                    default=0,
+                    min=0,
+                    max=15,
+                    tooltip="Frequency bands, 0 is the lowest frequency. Inclusive.",
+                ),
+                IO.Int.Input(
+                    "end_freq",
+                    default=15,
+                    min=0,
+                    max=15,
+                    tooltip="Frequency bands, 0 is the lowest frequency. Inclusive.",
+                ),
+                IO.Float.Input("strength", default=1.0, min=0.0, max=1.0, step=0.01),
+                IO.Float.Input("base_value", default=1.0, min=0.0, max=1.0, step=0.01),
+            ],
+            outputs=[IO.Mask.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "seconds": ("FLOAT", {"default": 120.0, "min": 1.0}),
-                "start_time": (
-                    "FLOAT",
-                    {
-                        "default": 0.0,
-                        "min": -99999.0,
-                        "tooltip": "Negative values count from the end.",
-                    },
-                ),
-                "end_time": (
-                    "FLOAT",
-                    {
-                        "default": -1.0,
-                        "min": -99999.0,
-                        "tooltip": "Negative values count from the end.",
-                    },
-                ),
-                "start_freq": (
-                    "INT",
-                    {
-                        "default": 0,
-                        "min": 0,
-                        "max": 15,
-                        "tooltip": "Frequency bands, 0 is the lowest frequency. Inclusive.",
-                    },
-                ),
-                "end_freq": (
-                    "INT",
-                    {
-                        "default": 15,
-                        "min": 0,
-                        "max": 15,
-                        "tooltip": "Frequency bands, 0 is the lowest frequency. Inclusive.",
-                    },
-                ),
-                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0}),
-                "base_value": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0}),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         seconds: float,
@@ -95,7 +94,7 @@ class MaskNode:
         end_freq: int,
         strength: float,
         base_value: float,
-    ) -> tuple[torch.Tensor]:
+    ) -> IO.NodeOutput:
         time_len = int(seconds * LATENT_TIME_MULTIPLIER)
         offs_start = int(start_time * LATENT_TIME_MULTIPLIER)
         offs_end = int(end_time * LATENT_TIME_MULTIPLIER)
@@ -112,10 +111,10 @@ class MaskNode:
             device="cpu",
         )
         mask[:, start_freq : end_freq + 1, offs_start : offs_end + 1] = strength
-        return (mask,)
+        return IO.NodeOutput(mask)
 
 
-class CutAudioCodesNode:
+class CutAudioCodesNode(IO.ComfyNode):
     DESCRIPTION = (
         "Can be used to select a range of audio codes based on time or indexes."
     )
@@ -134,61 +133,70 @@ class CutAudioCodesNode:
     )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "framerate_hz": (
-                    "STRING",
-                    {
-                        "default": "ace15",
-                        "placeholder": "Enter hz or a preset: ace15, yue2",
-                        "tooltip": "Used when setting a time-based time_mode. ACE-Step 1.5 uses 5hz (5.0), YuE2 uses 25hz (25.0). You may also enter a preset name. Available presets: ace15, yue2",
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="CutAudioCodes",
+            description="Can be used to select a range of audio codes based on time or indexes.",
+            inputs=[
+                IO.String.Input(
+                    "framerate_hz",
+                    default="ace15",
+                    placeholder="Enter hz or a preset: ace15, yue2",
+                    tooltip="Used when setting a time-based time_mode. ACE-Step 1.5 uses 5hz (5.0), YuE2 uses 25hz (25.0). You may also enter a preset name. Available presets: ace15, yue2",
                 ),
-                "audio_codes": (
-                    "STRING",
-                    {
-                        "forceInput": True,
-                        "tooltip": "Input audio codes. This can handle a comma-seperated list of integers or audio codes (with no delimiter) in the format <|audio_code_123|>. The node will look for the audio code prefix first (and other preceding text will be ignored). If it can't find the prefix, it will try to parse as a comma-separated list of integers. In other words, leading non-code text is fine if the input is audio codes, otherwise it must be a list of integers separated by commas.",
-                    },
+                IO.String.Input(
+                    "audio_codes",
+                    force_input=True,
+                    tooltip="Input audio codes. This can handle a comma-seperated list of integers or audio codes (with no delimiter) in the format <|audio_code_123|>. The node will look for the audio code prefix first (and other preceding text will be ignored). If it can't find the prefix, it will try to parse as a comma-separated list of integers. In other words, leading non-code text is fine if the input is audio codes, otherwise it must be a list of integers separated by commas.",
                 ),
-                "time_mode": (
-                    ("seconds", "index", "percent"),
-                    {
-                        "default": "seconds",
-                        "tooltip": "seconds - interpret the start/end parameters based on framerate_hz.\nindex - interpret the start/end parameters as absolute (integer) indexes.\npercent - interpret start/end as a percentage of the total codes length.",
-                    },
+                IO.Combo.Input(
+                    "time_mode",
+                    options=["seconds", "index", "percent"],
+                    default="seconds",
+                    tooltip="seconds - interpret the start/end parameters based on framerate_hz.\nindex - interpret the start/end parameters as absolute (integer) indexes.\npercent - interpret start/end as a percentage of the total codes length.",
                 ),
-                "start": (
-                    "FLOAT",
-                    {
-                        "default": 0.0,
-                        "max": 999999.0,
-                        "min": -999999.0,
-                        "tooltip": "Negative values count from the end. This is clamped to the valid range.",
-                    },
+                IO.Float.Input(
+                    "start",
+                    default=0.0,
+                    min=-999999.0,
+                    max=999999.0,
+                    step=0.01,
+                    tooltip="Negative values count from the end. This is clamped to the valid range.",
                 ),
-                "end": (
-                    "FLOAT",
-                    {
-                        "default": 999999.0,
-                        "max": 999999.0,
-                        "min": -999999.0,
-                        "tooltip": "Negative values count from the end. This is clamped to the valid range.",
-                    },
+                IO.Float.Input(
+                    "end",
+                    default=999999.0,
+                    min=-999999.0,
+                    max=999999.0,
+                    step=0.01,
+                    tooltip="Negative values count from the end. This is clamped to the valid range.",
                 ),
-                "output_mode": (
-                    ("tokens", "integers_commasep", "integers_spacesep", "json"),
-                    {
-                        "default": "tokens",
-                        "tooltip": "tokens - Outputs a sequence of <|audio_code_123|> tokens.\nintegers_commasep - outputs a sequence of comma-separated integers.\nintegers_commasep - outputs a sequence of space-delimited integers.\njson - same as integers_commasep except it will add square brackets around the result to turn it into a valid JSON (or Python) list.",
-                    },
+                IO.Combo.Input(
+                    "output_mode",
+                    options=[
+                        "tokens",
+                        "integers_commasep",
+                        "integers_spacesep",
+                        "json",
+                    ],
+                    default="tokens",
+                    tooltip="tokens - Outputs a sequence of <|audio_code_123|> tokens.\nintegers_commasep - outputs a sequence of comma-separated integers.\nintegers_commasep - outputs a sequence of space-delimited integers.\njson - same as integers_commasep except it will add square brackets around the result to turn it into a valid JSON (or Python) list.",
                 ),
-            },
-        }
+            ],
+            outputs=[
+                IO.String.Output("parsed_codes"),
+                IO.Int.Output("input_length"),
+                IO.Int.Output("output_length"),
+                IO.Int.Output("start_index"),
+                IO.Int.Output("end_index"),
+                IO.Float.Output("time"),
+                IO.Float.Output("start_time"),
+                IO.Float.Output("end_time"),
+            ],
+        )
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         framerate_hz: str,
@@ -197,7 +205,7 @@ class CutAudioCodesNode:
         start: float,
         end: float,
         output_mode: str,
-    ) -> tuple[str, int, int, int, int, float, float, float]:
+    ) -> IO.NodeOutput:
         framerate_hz = framerate_hz.strip().lower()
         time_mode = time_mode.strip().lower()
         output_mode = output_mode.strip().lower()
@@ -263,7 +271,7 @@ class CutAudioCodesNode:
         result = delim.join(codes_gen)
         if output_mode == "json":
             result = f"[{result}]"
-        return (
+        return IO.NodeOutput(
             result,
             n_codes,
             output_length,

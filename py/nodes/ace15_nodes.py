@@ -4,6 +4,7 @@ from typing import Any
 import torch
 import yaml
 from comfy import model_management, model_patcher, patcher_extension, samplers
+from comfy_api.latest import IO
 
 from ..ace_utils import (
     LATENT_TIME_MULTIPLIER_15,
@@ -11,58 +12,49 @@ from ..ace_utils import (
     get_ace15_silence_latent,
 )
 from ..utils import GlobalProjection, parse_audio_codes
+from ._types import ACE15GlobalProjection, ACE15LMHints, ConditioningACELyrics, schema
 
 
-class ModelPatchAce15Use4dLatentNode:
-    DESCRIPTION = "Patches an ACE 1.5 model (or theoretically, any model that uses 3D latents) to handle 4D latent inputs/outputs. The point of doing this is because many existing nodes are not able to handle 3D latents. You will also likely need to use the SqueezeUnsqueezeLatentDimension node on both sides of sampling (unsqueeze before, squeeze after). NOTE: This node is a hacky abomination. There are probably many cases where it where it won't function correctly, it's also quite likely to break if ComfyUI changes stuff. There really just isn't a reliable way to do what this is trying to do."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("MODEL",)
+class ModelPatchAce15Use4dLatentNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="ModelPatchAce15Use4dLatent",
+            description="Patches an ACE 1.5 model (or theoretically, any model that uses 3D latents) to handle 4D latent inputs/outputs. The point of doing this is because many existing nodes are not able to handle 3D latents. You will also likely need to use the SqueezeUnsqueezeLatentDimension node on both sides of sampling (unsqueeze before, squeeze after). NOTE: This node is a hacky abomination. There are probably many cases where it where it won't function correctly, it's also quite likely to break if ComfyUI changes stuff. There really just isn't a reliable way to do what this is trying to do.",
+            inputs=[
+                IO.Model.Input("model"),
+                IO.Boolean.Input(
+                    "preserve_patch",
+                    default=True,
+                    tooltip="Preserves/delegates to an existing patch of the same type (if it exists) instead of replacing it.",
+                ),
+                IO.Int.Input(
+                    "dimension",
+                    default=-2,
+                    min=-9999,
+                    max=9999,
+                    tooltip="Negative dimensions count from the end.",
+                ),
+                IO.Int.Input(
+                    "expected_dimensions",
+                    default=4,
+                    min=2,
+                    max=9999,
+                    tooltip="Number of dimensions to expect, generally this would be original model dimensions + 1.",
+                ),
+            ],
+            outputs=[IO.Model.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "model": ("MODEL",),
-            },
-            "optional": {
-                "preserve_patch": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": "Preserves/delegates to an existing patch of the same type (if it exists) instead of replacing it.",
-                    },
-                ),
-                "dimension": (
-                    "INT",
-                    {
-                        "default": 2,
-                        "min": -9999,
-                        "max": 9999,
-                        "tooltip": "Negative dimensions count from the end.",
-                    },
-                ),
-                "expected_dimensions": (
-                    "INT",
-                    {
-                        "default": 4,
-                        "min": 2,
-                        "max": 9999,
-                        "tooltip": "Number of dimensions to expect, generally this would be original model dimensions + 1.",
-                    },
-                ),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         model: model_patcher.ModelPatcher,
         preserve_patch: bool = True,
         dimension: int = 2,
         expected_dimensions: int = 4,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         model = model.clone()
         old_wrapper = (
             model.model_options.get("sampler_calc_cond_batch_function")
@@ -97,7 +89,7 @@ class ModelPatchAce15Use4dLatentNode:
                 for t in result
             ]
 
-        def outer_sample_wrapper(executor, *args, **kwargs):
+        def outer_sample_wrapper(executor, *args: Any, **kwargs: Any):
             noise = args[0]
             co = getattr(executor, "class_obj", None)
             inner_sample = getattr(co, "inner_sample", None)
@@ -108,7 +100,7 @@ class ModelPatchAce15Use4dLatentNode:
             ):
                 return executor(*args, **kwargs)
 
-            def the_horror_pt1(*args, **kwargs):
+            def the_horror_pt1(*args: Any, **kwargs: Any):
                 # AKA inner sample wrapper, which can't currently be hooked.
                 inner_noise = args[0]
                 inner_model = getattr(co, "inner_model", None)
@@ -120,7 +112,7 @@ class ModelPatchAce15Use4dLatentNode:
                 ):
                     return inner_sample(*args, **kwargs)
 
-                def the_horror_pt2(*args, **kwargs):
+                def the_horror_pt2(*args: Any, **kwargs: Any):
                     ec_noise = kwargs.get("noise", None)
                     if (
                         isinstance(ec_noise, torch.Tensor)
@@ -159,50 +151,48 @@ class ModelPatchAce15Use4dLatentNode:
             "acetricks_use4dlatent_hack",
             outer_sample_wrapper,
         )
-        return (model,)
+        return IO.NodeOutput(model)
 
 
-class EmptyAce15LatentFromConditioningNode:
-    DESCRIPTION = "Creates an empty latent from ACE-Steps 1.5 conditioning. Calculates the size from the number of LM audio codes in the conditioning, so it's only useful if you are using the LM feature."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("LATENT",)
+class EmptyAce15LatentFromConditioningNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="EmptyAce15LatentFromConditioning",
+            description="Creates an empty latent from ACE-Steps 1.5 conditioning. Calculates the size from the number of LM audio codes in the conditioning, so it's only useful if you are using the LM feature.",
+            inputs=[
+                IO.Conditioning.Input("conditioning"),
+                IO.Int.Input(
+                    "batch_size",
+                    default=1,
+                    min=1,
+                    max=9999,
+                ),
+                IO.Float.Input(
+                    "minimum_duration",
+                    default=1.0,
+                    min=0.0,
+                    max=9999.0,
+                    step=0.0001,
+                    tooltip="Will trigger an error if there aren't enough audio codes to reach the specified duration.",
+                ),
+                IO.Combo.Input(
+                    "empty_mode",
+                    options=["silence", "zeros"],
+                    default="silence",
+                    tooltip="Controls whether the empty latent or padding gets filled with zeros or the latent representation of silent audio.",
+                ),
+                IO.Latent.Input(
+                    "latent",
+                    optional=True,
+                    tooltip="Optional latent input. If supplied, it will be trimmed or padded to match the audio codes. This node can handle a 4D unsqueezed latent and if supplied, the output will also be 4D.",
+                ),
+            ],
+            outputs=[IO.Latent.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "conditioning": ("CONDITIONING",),
-            },
-            "optional": {
-                "batch_size": ("INT", {"default": 1, "min": 1, "max": 9999}),
-                "minimum_duration": (
-                    "FLOAT",
-                    {
-                        "default": 1.0,
-                        "min": 0.0,
-                        "max": 9999.0,
-                        "tooltip": "Will trigger an error if there aren't enough audio codes to reach the specified duration.",
-                    },
-                ),
-                "empty_mode": (
-                    ("zeros", "silence"),
-                    {
-                        "default": "silence",
-                        "tooltip": "Controls whether the empty latent or padding gets filled with zeros or the latent representation of silent audio.",
-                    },
-                ),
-                "latent": (
-                    "LATENT",
-                    {
-                        "tooltip": "Optional latent input. If supplied, it will be trimmed or padded to match the audio codes. This node can handle a 4D unsqueezed latent and if supplied, the output will also be 4D.",
-                    },
-                ),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         conditioning: list,
@@ -210,7 +200,7 @@ class EmptyAce15LatentFromConditioningNode:
         minimum_duration: float = 0.0,
         empty_mode: str = "silence",
         latent: dict | None = None,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         n_codes = 0
         for _, d in conditioning:
             audio_codes = d.get("audio_codes")
@@ -276,48 +266,39 @@ class EmptyAce15LatentFromConditioningNode:
                 samples = samples.clone()
         if ref_latent is not None and ref_latent.ndim == 4:
             samples = samples.unsqueeze(-2)
-        return ({"samples": samples, "type": "audio"},)
+        return IO.NodeOutput({"samples": samples, "type": "audio"})
 
 
-class Ace15CompressDuplicateAudioCodesNode:
-    DESCRIPTION = "Creates an empty latent from ACE-Steps 1.5 conditioning. Calculates the size from the number of LM audio codes in the conditioning, so it's only useful if you are using the LM feature."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("CONDITIONING",)
-
+class Ace15CompressDuplicateAudioCodesNode(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "conditioning": ("CONDITIONING",),
-            },
-            "optional": {
-                "mode": (
-                    ("start", "end", "start_end", "anywhere"),
-                    {
-                        "default": "end",
-                        "tooltip": "Controls whether the node prunes duplicate audio codes from the beginning, end of the list, both head and tail or has no location restriction.",
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="Ace15CompressDuplicateAudioCodes",
+            description="Squashes duplicate audio codes in ACE-Step 1.5 conditioning.",
+            inputs=[
+                IO.Conditioning.Input("conditioning"),
+                IO.Combo.Input(
+                    "mode",
+                    options=["start", "end", "start_end", "anywhere"],
+                    default="end",
+                    tooltip="Controls whether the node prunes duplicate audio codes from the beginning, end of the list, both head and tail or has no location restriction.",
                 ),
-                "repeat_limit": (
-                    "INT",
-                    {
-                        "default": 3,
-                        "min": 1,
-                        "max": 9999,
-                    },
+                IO.Int.Input(
+                    "repeat_limit",
+                    default=3,
+                    min=1,
+                    max=9999,
                 ),
-                "repeat_replace": (
-                    "INT",
-                    {
-                        "default": -1,
-                        "min": -1,
-                        "max": 9999,
-                        "tooltip": "When set to -1, will use the repeat_limit value. Otherwise, you can can prune repeated codes by setting this to 0 or possibly even expand them further (sounds like a bad idea).",
-                    },
+                IO.Int.Input(
+                    "repeat_replace",
+                    default=-1,
+                    min=-1,
+                    max=9999,
+                    tooltip="Not yet implemented: When set to -1, will use the repeat_limit value. Otherwise, you can can prune repeated codes by setting this to 0 or possibly even expand them further (sounds like a bad idea).",
                 ),
-            },
-        }
+            ],
+            outputs=[IO.Conditioning.Output()],
+        )
 
     @staticmethod
     def simple_rle(items: list | tuple) -> tuple:
@@ -383,14 +364,15 @@ class Ace15CompressDuplicateAudioCodesNode:
         return audio_codes.__class__(cls.simple_unrle(ac_rle))
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         conditioning: list,
         mode: str,
         repeat_limit: int = 3,
+        # FIXME: Actually implement this.
         repeat_replace: int = -1,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         mode = mode.strip().lower()
         repeat_limit = max(1, repeat_limit)
         apply_any = mode == "anywhere"
@@ -399,8 +381,8 @@ class Ace15CompressDuplicateAudioCodesNode:
 
         result = []
 
-        for t, d in conditioning:
-            d = d.copy()
+        for t, d_ in conditioning:
+            d = d_.copy()
             audio_codes = d.get("audio_codes")
             if (
                 isinstance(audio_codes, (list, tuple))
@@ -417,15 +399,10 @@ class Ace15CompressDuplicateAudioCodesNode:
                     for codes_item in audio_codes
                 )
             result.append([t.clone(), d])
-        return (result,)
+        return IO.NodeOutput(result)
 
 
-class TextEncodeAce15Node:
-    DESCRIPTION = "Text encoder for ACE-Steps 1.5 with extended features."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("CONDITIONING",)
-
+class TextEncodeAce15Node(IO.ComfyNode):
     _DEFAULT_YAML = """# YAML metadata here. Must be a YAML object.
 # Most keys support a _negative suffix, i.e. bpm_negative.
 # There is no error checking so if you do "bpm: urmom", all I can say is good luck.
@@ -436,48 +413,92 @@ keyscale: D major
 """
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "clip": ("CLIP",),
-                "duration": ("FLOAT", {"default": 120.0, "min": 0.2, "step": 0.2}),
-                "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
-                "tags": (
-                    "STRING",
-                    {"defaultInput": True, "dynamicPrompts": False, "multiline": True},
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="TextEncodeAce15",
+            description="Text encoder for ACE-Step 1.5 with extended features.",
+            inputs=[
+                IO.Clip.Input("clip"),
+                IO.Float.Input(
+                    "duration",
+                    default=120.0,
+                    min=0.02,
+                    step=0.1,
+                    tooltip="Will trigger an error if there aren't enough audio codes to reach the specified duration.",
                 ),
-                "lyrics": (
-                    "STRING",
-                    {"defaultInput": True, "dynamicPrompts": False, "multiline": True},
+                IO.Int.Input(
+                    "seed",
+                    default=0,
+                    min=0,
+                    max=0xFFFFFFFFFFFFFFFF,
+                    control_after_generate=IO.ControlAfterGenerate.fixed,
                 ),
-                "generate_audio_codes": ("BOOLEAN", {"default": True}),
-                "cfg_scale": ("FLOAT", {"default": 2.0}),
-                "temperature": ("FLOAT", {"default": 0.85}),
-                "top_p": ("FLOAT", {"default": 0.9}),
-                "top_k": ("INT", {"default": 0, "min": 0}),
-                "yaml_metadata": (
-                    "STRING",
-                    {
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "default": cls._DEFAULT_YAML,
-                    },
+                IO.String.Input(
+                    "tags",
+                    default="",
+                    dynamic_prompts=False,
+                    multiline=True,
                 ),
-            },
-            "optional": {
-                "tags_negative": (
-                    "STRING",
-                    {"defaultInput": True, "dynamicPrompts": False, "multiline": True},
+                IO.String.Input(
+                    "lyrics",
+                    default="",
+                    dynamic_prompts=False,
+                    multiline=True,
                 ),
-                "lyrics_negative": (
-                    "STRING",
-                    {"defaultInput": True, "dynamicPrompts": False, "multiline": True},
+                IO.Boolean.Input("generate_audio_codes", default=True),
+                IO.Float.Input(
+                    "cfg_scale",
+                    default=2.0,
+                    min=-9999.0,
+                    max=9999.0,
+                    step=0.01,
                 ),
-            },
-        }
+                IO.Float.Input(
+                    "temperature",
+                    default=0.85,
+                    min=0.0,
+                    max=1000.0,
+                    step=0.01,
+                ),
+                IO.Float.Input(
+                    "top_p",
+                    default=0.9,
+                    min=0.0,
+                    max=1.0,
+                    step=0.01,
+                ),
+                IO.Int.Input(
+                    "top_k",
+                    default=0,
+                    min=0,
+                    max=99999,
+                ),
+                IO.String.Input(
+                    "yaml_metadata",
+                    default=cls._DEFAULT_YAML,
+                    dynamic_prompts=False,
+                    multiline=True,
+                ),
+                IO.String.Input(
+                    "tags_negative",
+                    dynamic_prompts=False,
+                    multiline=True,
+                    force_input=True,
+                    optional=True,
+                ),
+                IO.String.Input(
+                    "lyrics_negative",
+                    dynamic_prompts=False,
+                    multiline=True,
+                    force_input=True,
+                    optional=True,
+                ),
+            ],
+            outputs=[IO.Conditioning.Output()],
+        )
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         clip: object,
@@ -486,6 +507,7 @@ keyscale: D major
         tags: str,
         lyrics: str,
         generate_audio_codes: bool,
+        # FIXME: Why doesn't this do anything?
         cfg_scale: float,
         temperature: float,
         top_p: float,
@@ -493,7 +515,7 @@ keyscale: D major
         yaml_metadata: str,
         tags_negative: str | None = None,
         lyrics_negative: str | None = None,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         parsed_metadata = yaml.safe_load(yaml_metadata)
         if parsed_metadata is None:
             parsed_metadata = {}
@@ -514,15 +536,10 @@ keyscale: D major
             tkwargs["lyrics_negative"] = lyrics_negative
         tkwargs |= parsed_metadata
         tokens = clip.tokenize(tags, **tkwargs)
-        return (clip.encode_from_tokens_scheduled(tokens),)
+        return IO.NodeOutput(clip.encode_from_tokens_scheduled(tokens))
 
 
-class RawTextEncodeAce15Node:
-    DESCRIPTION = "Advanced text encoder for ACE-Steps 1.5."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("CONDITIONING",)
-
+class RawTextEncodeAce15Node(IO.ComfyNode):
     _DEFAULT_YAML = """# YAML metadata here. Must be a YAML object.
 # There is absolutely no error checking or type checking for these fields.
 
@@ -640,70 +657,59 @@ audio_codes: null
 """
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "clip": ("CLIP",),
-                "yaml_text": (
-                    "STRING",
-                    {
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "default": cls._DEFAULT_YAML,
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="RawTextEncodeAce15",
+            description="Advanced text encoder for ACE-Step 1.5.",
+            inputs=[
+                IO.Clip.Input("clip"),
+                IO.String.Input(
+                    "yaml_text",
+                    default=cls._DEFAULT_YAML,
+                    dynamic_prompts=False,
+                    multiline=True,
                 ),
-            },
-            "optional": {
-                "lyrics_prompt": (
-                    "STRING",
-                    {
-                        "defaultInput": True,
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "tooltip": "Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated.",
-                    },
+                IO.String.Input(
+                    "lyrics_prompt",
+                    optional=True,
+                    dynamic_prompts=False,
+                    multiline=True,
+                    tooltip="Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated.",
                 ),
-                "dit_prompt": (
-                    "STRING",
-                    {
-                        "defaultInput": True,
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "tooltip": "Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated.",
-                    },
+                IO.String.Input(
+                    "dit_prompt",
+                    optional=True,
+                    dynamic_prompts=False,
+                    multiline=True,
+                    tooltip="Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated.",
                 ),
-                "lm_prompt": (
-                    "STRING",
-                    {
-                        "defaultInput": True,
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "tooltip": "Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated.",
-                    },
+                IO.String.Input(
+                    "lm_prompt",
+                    optional=True,
+                    dynamic_prompts=False,
+                    multiline=True,
+                    tooltip="Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated.",
                 ),
-                "lm_prompt_negative": (
-                    "STRING",
-                    {
-                        "defaultInput": True,
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "tooltip": "Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated.",
-                    },
+                IO.String.Input(
+                    "lm_prompt_negative",
+                    optional=True,
+                    dynamic_prompts=False,
+                    multiline=True,
+                    tooltip="Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated.",
                 ),
-                "audio_codes": (
-                    "STRING",
-                    {
-                        "defaultInput": True,
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "tooltip": "Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated. When attached, must either be a string of comma-separated integer audio code values or tokens as show in the example.",
-                    },
+                IO.String.Input(
+                    "audio_codes",
+                    optional=True,
+                    dynamic_prompts=False,
+                    multiline=True,
+                    tooltip="Optional input. See example YAML for the correct format. Will overwrite the YAML key when populated. When attached, must either be a string of comma-separated integer audio code values or tokens as show in the example.",
                 ),
-            },
-        }
+            ],
+            outputs=[IO.Conditioning.Output()],
+        )
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         clip: object,
@@ -713,7 +719,7 @@ audio_codes: null
         lm_prompt: str | None = None,
         lm_prompt_negative: str | None = None,
         audio_codes: str | None = None,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         parsed_metadata = yaml.safe_load(yaml_text)
         if not isinstance(parsed_metadata, dict):
             raise TypeError("yaml_metadata must be a YAML object")
@@ -787,7 +793,7 @@ audio_codes: null
         encode_input = {
             key_fixup.get(k, k): clip.tokenizer.qwen3_06b.tokenize_with_weights(
                 v,
-                False,
+                False,  # noqa: FBT003
                 disable_weights=k not in allow_token_weights,
                 **tokenizer_kwargs,
             )
@@ -805,32 +811,35 @@ audio_codes: null
         if audio_codes is not None:
             for _, d in conditioning:
                 d["audio_codes"] = [list(audio_codes)]
-        return (conditioning,)
+        return IO.NodeOutput(conditioning)
 
 
-class Ace15LatentToAudioCodesNode:
-    DESCRIPTION = "Extracts audio codes from an ACE-Steps 1.5 latent or ACE15_LM_HINTS input (just pass it as a latent). This is probably not working correctly at the moment since the extracted codes don't work very well for sampling."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("CONDITIONING_ACE_LYRICS", "LATENT", "STRING", "ACE15_LM_HINTS")
-
+class Ace15LatentToAudioCodesNode(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "model": ("MODEL",),
-                "latent": ("LATENT,ACE15_LM_HINTS",),
-            },
-            "optional": {
-                "include_upsampled_codes": (
-                    "BOOLEAN",
-                    {
-                        "default": False,
-                        "tooltip": "When disabled, the latent output will just be an empty latent.",
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="Ace15LatentToAudioCodes",
+            description="Extracts audio codes from an ACE-Step 1.5 latent or ACE15_LM_HINTS input (just pass it as a latent). This is probably not working correctly at the moment since the extracted codes don't work very well for sampling.",
+            inputs=[
+                IO.Model.Input("model"),
+                IO.MultiType.Input(
+                    "latent",
+                    tooltip="Connect a LATENT or ACE15_LM_HINTS here.",
+                    types=[IO.Latent, ACE15LMHints],
                 ),
-            },
-        }
+                IO.Boolean.Input(
+                    "include_upsampled_codes",
+                    default=False,
+                    tooltip="When disabled, the latent output will just be an empty latent.",
+                ),
+            ],
+            outputs=[
+                ConditioningACELyrics.Output(),
+                IO.Latent.Output(),
+                IO.String.Output(),
+                ACE15LMHints.Output(),
+            ],
+        )
 
     @staticmethod
     @torch.no_grad()
@@ -871,13 +880,13 @@ class Ace15LatentToAudioCodesNode:
         return indices, lm_hints_5hz, upsampled_codes
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         model: object,
         latent: dict,
         include_upsampled_codes: bool = False,
-    ) -> tuple[list[dict], dict[str, Any], str, dict[str, Any]]:
+    ) -> IO.NodeOutput:
         samples = latent["samples"]
         if samples.shape[0] != 1:
             raise ValueError("This node can't current handle batches")
@@ -912,7 +921,7 @@ class Ace15LatentToAudioCodesNode:
                 ),
             }
         ac_tokens = "".join(f"<|audio_code_{i}|>" for i in ac[0])
-        return (
+        return IO.NodeOutput(
             [result],
             latent,
             ac_tokens,
@@ -920,33 +929,30 @@ class Ace15LatentToAudioCodesNode:
         )
 
 
-class Ace15AudioCodesToLatentNode:
-    DESCRIPTION = "Converts audio codes from either a string or CONDITIONING_ACE_LYRICS to the 'upscaled' format (same shape as a latent). Note that if it's something like codes from a LLM then it will be lacking timbre information so you can't actually VAE decode it to audio."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("LATENT", "ACE15_LM_HINTS")
-
+class Ace15AudioCodesToLatentNode(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "model": ("MODEL",),
-                "codes_source": (
-                    "STRING,CONDITIONING_ACE_LYRICS",
-                    {
-                        "tooltip": "This can accept either a string or CONDITIONING_ACE_LYRICS as input. For the second option, the first item needs to actually have codes present.",
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="Ace15AudioCodesToLatent",
+            description="Converts audio codes from either a string or CONDITIONING_ACE_LYRICS to the 'upscaled' format (same shape as a latent). Note that if it's something like codes from a LLM then it will be lacking timbre information so you can't actually VAE decode it to audio.",
+            inputs=[
+                IO.Model.Input("model"),
+                IO.MultiType.Input(
+                    "codes_source",
+                    tooltip="This can accept either a string or CONDITIONING_ACE_LYRICS as input. For the second option, the first item needs to actually have codes present.",
+                    types=[IO.String, ConditioningACELyrics],
                 ),
-            },
-        }
+            ],
+            outputs=[IO.Latent.Output(), ACE15LMHints.Output()],
+        )
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         model: object,
         codes_source: str | list,
-    ) -> tuple[dict, dict]:
+    ) -> IO.NodeOutput:
         if (
             isinstance(codes_source, (list, tuple))
             and len(codes_source)
@@ -993,66 +999,56 @@ class Ace15AudioCodesToLatentNode:
         )
         result_5hz = {"samples": hints_5hz, "type": "ace15_lm_hints"}
         result_25hz = {"samples": hints_25hz, "type": "audio"}
-        return (result_25hz, result_5hz)
+        return IO.NodeOutput(result_25hz, result_5hz)
 
 
-class Ace15GetGlobalProjectionNode:
-    DESCRIPTION = "For use with the Ace15LMHintsToLatentForVisualization node. See the description of that node for more information about why you might want to use this."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("ACE15_GLOBAL_PROJECTION",)
+class Ace15GetGlobalProjectionNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="Ace15GetGlobalProjection",
+            description="For use with the Ace15LMHintsToLatentForVisualization node. See the description of that node for more information about why you might want to use this.",
+            inputs=[
+                IO.Int.Input(
+                    "dimensions",
+                    default=192,
+                    min=1,
+                    max=2048,
+                    tooltip="If you visualize a latent or hints with this projection, this roughly translates to the height dimension.",
+                ),
+                IO.Int.Input(
+                    "multiverse_id",
+                    default=42,
+                    min=1,
+                    max=0xFFFFFFFF,
+                    control_after_generate=IO.ControlAfterGenerate.fixed,
+                    tooltip="AKA the seed. You definitely do not want to interpret stuff a different way every time you call this. NOTE: Changing this has an effect even if you don't generate a random universe.",
+                ),
+                IO.Int.Input(
+                    "dimension",
+                    default=32,
+                    min=0,
+                    max=256,
+                    tooltip="Uses ICA (possibly slow) to generate a better projection. Set this to 0 to disable ICA.",
+                ),
+                IO.Model.Input(
+                    "model",
+                    optional=True,
+                    tooltip="If you don't attach a model here, a random one will be built based on the supplied seed.",
+                ),
+            ],
+            outputs=[ACE15GlobalProjection.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "dimensions": (
-                    "INT",
-                    {
-                        "min": 1,
-                        "max": 2048,
-                        "default": 192,
-                        "tooltip": "If you visualize a latent or hints with this projection, this roughly translates to the height dimension.",
-                    },
-                ),
-                "multiverse_id": (
-                    "INT",
-                    {
-                        "mint": 1,
-                        "max": 0xFFFFFFFF,
-                        "default": 42,
-                        "tooltip": "AKA the seed. Not called 'seed' because of ComfyUI's annoying default behavior of auto incrementing seeds. You definitely do not want to interpret stuff a different way every time you call this. NOTE: Changing this has an effect even if you don't generate a random universe.",
-                    },
-                ),
-                "ica_iterations": (
-                    "INT",
-                    {
-                        "min": 0,
-                        "max": 256,
-                        "default": 32,
-                        "tooltip": "Uses ICA (possibly slow) to generate a better projection. Set this to 0 to disable ICA.",
-                    },
-                ),
-            },
-            "optional": {
-                "model": (
-                    "MODEL",
-                    {
-                        "tooltip": "If you don't attach a model here, a random one will be built based on the supplied seed.",
-                    },
-                ),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         dimensions: int,
         multiverse_id: int,
         ica_iterations: int,
         model: object | None = None,
-    ) -> tuple[GlobalProjection]:
+    ) -> IO.NodeOutput:
         if model is not None:
             model_management.load_model_gpu(model)
             mmodel = model.model
@@ -1075,43 +1071,40 @@ class Ace15GetGlobalProjectionNode:
             device="cpu",
             dtype=torch.float32,
         ).to(dtype=torch.float32, device=model_management.intermediate_device())
-        return (proj,)
+        return IO.NodeOutput(proj)
 
 
-class Ace15LMHintsToLatentForVisualizationNode:
-    DESCRIPTION = "This node takes a ACE15_LM_HINTS input with 2048 dimensions and reduces it to a more manageable size, to be used with the VisualizeLatent node. Without this, your visualization would be 2048+ pixels tall. You could just scale it, but this tries to use the model's own audio tokenizer to retain as much semantic information as possible."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("LATENT",)
+class Ace15LMHintsToLatentForVisualizationNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="Ace15LMHintsToLatentForVisualization",
+            description="This node takes a ACE15_LM_HINTS input with 2048 dimensions and reduces it to a more manageable size, to be used with the VisualizeLatent node. Without this, your visualization would be 2048+ pixels tall. You could just scale it, but this tries to use the model's own audio tokenizer to retain as much semantic information as possible.",
+            inputs=[
+                ACE15GlobalProjection.Input(
+                    "projection",
+                    tooltip="Use the output from the Ace15GetGlobalProjection node here.",
+                ),
+                ACE15LMHints.Input(
+                    "lm_hints",
+                    tooltip="This can also take a LATENT input. If you use this feature, I recommend using an project that was generated without the MODEL input connected.",
+                ),
+                IO.Boolean.Input(
+                    "normalize_channels",
+                    default=False,
+                ),
+            ],
+            outputs=[IO.Latent.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "projection": (
-                    "ACE15_GLOBAL_PROJECTION",
-                    {
-                        "tooltip": "Use the output from the Ace15GetGlobalProjection node here.",
-                    },
-                ),
-                "lm_hints": (
-                    "ACE15_LM_HINTS",
-                    {
-                        "tooltip": "This can also take a LATENT input. If you use this feature, I recommend using an project that was generated without the MODEL input connected.",
-                    },
-                ),
-                "normalize_channels": ("BOOLEAN", {"default": False}),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         projection: GlobalProjection,
         lm_hints: dict,
         normalize_channels: bool = True,
-    ) -> tuple[dict]:
+    ) -> IO.NodeOutput:
         samples = lm_hints["samples"]
         if samples.ndim < 3:
             raise ValueError("Samples (lm_hints) input must be at least 3D")
@@ -1133,4 +1126,4 @@ class Ace15LMHintsToLatentForVisualizationNode:
             result -= mins
             result /= denom
         result = result.to(device=samples.device, dtype=samples.dtype)
-        return ({"samples": result, "type": "ace15_reduced_lm_hints"},)
+        return IO.NodeOutput({"samples": result, "type": "ace15_reduced_lm_hints"})

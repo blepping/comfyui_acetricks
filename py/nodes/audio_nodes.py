@@ -1,35 +1,34 @@
 import math
 
 import torch
+from comfy_api.latest import IO
 
 from .. import external
 from ..utils import fixup_waveform
+from ._types import schema
 
 
-class AudioFromBatchNode:
-    DESCRIPTION = "Can be used to extract batch items from AUDIO."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("AUDIO",)
-
+class AudioFromBatchNode(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "audio": ("AUDIO",),
-                "start": (
-                    "INT",
-                    {
-                        "default": 0,
-                        "tooltip": "Start index (zero-based). Negative indexes count from the end.",
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="AudioFromBatch",
+            description="Can be used to extract batch items from AUDIO.",
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Int.Input(
+                    "start",
+                    default=0,
+                    min=-9999,
+                    tooltip="Start index (zero-based). Negative indexes count from the end.",
                 ),
-                "length": ("INT", {"default": 1, "min": 0}),
-            },
-        }
+                IO.Int.Input("length", default=1, min=0),
+            ],
+            outputs=[IO.Audio.Output()],
+        )
 
     @classmethod
-    def go(cls, *, audio: dict, start: int, length: int) -> tuple:
+    def execute(cls, *, audio: dict, start: int, length: int) -> IO.NodeOutput:
         waveform = audio["waveform"]
         if not waveform.ndim == 3:
             raise ValueError("Expected 3D waveform")
@@ -39,42 +38,44 @@ class AudioFromBatchNode:
         if start < 0:
             raise ValueError("Start index is out of range")
         new_waveform = waveform[start : start + length].clone()
-        return (audio | {"waveform": new_waveform},)
+        return IO.NodeOutput(audio | {"waveform": new_waveform})
 
 
-class WaveformNode:
-    DESCRIPTION = "Creates a waveform image from audio."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("IMAGE",)
+class WaveformNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="Waveform Image",
+            description="Creates a waveform image from audio.",
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Int.Input("width", default=800, min=1),
+                IO.Int.Input("height", default=200, min=1),
+                IO.String.Input("background_rgb", default="000020"),
+                IO.String.Input(
+                    "left_rgb",
+                    default="e0a080",
+                    tooltip="Used for both channels in the case of mono audio.",
+                ),
+                IO.String.Input("right_rgb", default="80e0a0"),
+                IO.Combo.Input(
+                    "mode",
+                    options=["normal", "rescaled", "log", "log_rescaled"],
+                    default="rescaled",
+                ),
+                IO.Float.Input(
+                    "log_factor",
+                    default=10.0,
+                    min=0.0,
+                    step=0.01,
+                ),
+                IO.Int.Input("oversampling", default=4, min=1),
+            ],
+            outputs=[IO.Image.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict[str, dict]:
-        return {
-            "required": {
-                "audio": ("AUDIO",),
-                "width": ("INT", {"default": 800, "min": 1}),
-                "height": ("INT", {"default": 200, "min": 1}),
-                "background_rgb": ("STRING", {"default": "000020"}),
-                "left_rgb": (
-                    "STRING",
-                    {
-                        "default": "e0a080",
-                        "tooltip": "Used for both channels in the case of mono audio.",
-                    },
-                ),
-                "right_rgb": ("STRING", {"default": "80e0a0"}),
-                "mode": (
-                    ("normal", "rescaled", "log", "log_rescaled"),
-                    {"default": "rescaled"},
-                ),
-                "log_factor": ("FLOAT", {"default": 10.0, "min": 0.0, "step": 0.01}),
-                "oversampling": ("INT", {"default": 4, "min": 1}),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         audio: dict,
@@ -86,7 +87,7 @@ class WaveformNode:
         mode: str,
         log_factor: float,
         oversampling: int,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         height = max(1, height // 2)
         n = int(background_rgb, 16)
         brgb = tuple(((n >> (i * 8)) & 255) / 255 for i in range(2, -1, -1))
@@ -141,43 +142,40 @@ class WaveformNode:
         result = torch.cat((limg, rimg.flip(dims=(1,))), dim=1)
         if result.shape[2] != width:
             result = torch.nn.functional.interpolate(
-                result.movedim(-1, 1), size=(height * 2, width), mode="bicubic"
+                result.movedim(-1, 1),
+                size=(height * 2, width),
+                mode="bicubic",
             ).movedim(1, -1)
-        return (result.to(device="cpu", dtype=torch.float32),)
+        return IO.NodeOutput(result.to(device="cpu", dtype=torch.float32))
 
 
-class AudioLevelsNode:
-    DESCRIPTION = "The values in the waveform range for -1 to 1. This node allows you to scale audio to a percentage of that range."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("AUDIO",)
+class AudioLevelsNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="AudioLevels",
+            description="The values in the waveform range for -1 to 1. This node allows you to scale audio to a percentage of that range.",
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Float.Input(
+                    "scale",
+                    default=0.95,
+                    min=0.0,
+                    max=1.0,
+                    step=0.001,
+                    tooltip="Percentage where 1.0 indicates 100% of the maximum allowed value in an audio tensor. You can use 1.0 to make it as loud as possible without actually clipping.",
+                ),
+                IO.Boolean.Input(
+                    "per_channel",
+                    default=False,
+                    tooltip="When enabled, the levels for each channel will be scaled independently. For multi-channel audio (like stereo) enabling this will not preserve the relative levels between the channels so probably should be left disabled most of the time.",
+                ),
+            ],
+            outputs=[IO.Audio.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "audio": ("AUDIO",),
-                "scale": (
-                    "FLOAT",
-                    {
-                        "default": 0.95,
-                        "min": 0.0,
-                        "max": 1.0,
-                        "tooltip": "Percentage where 1.0 indicates 100% of the maximum allowed value in an audio tensor. You can use 1.0 to make it as loud as possible without actually clipping.",
-                    },
-                ),
-                "per_channel": (
-                    "BOOLEAN",
-                    {
-                        "default": False,
-                        "tooltip": "When enabled, the levels for each channel will be scaled independently. For multi-channel audio (like stereo) enabling this will not preserve the relative levels between the channels so probably should be left disabled most of the time.",
-                    },
-                ),
-            },
-        }
-
-    @classmethod
-    def go(cls, *, audio: dict, scale: float, per_channel: bool) -> tuple[dict]:
+    def execute(cls, *, audio: dict, scale: float, per_channel: bool) -> IO.NodeOutput:
         waveform = audio["waveform"].to(device="cpu", copy=True)
         if waveform.ndim == 1:
             waveform = waveform[None, None, ...]
@@ -191,32 +189,28 @@ class AudioLevelsNode:
         max_val = max_val[..., None] if per_channel else max_val[..., None, None]
         # Max could be 0, multiplying by 0 is fine in that case.
         waveform *= (scale / max_val).nan_to_num()
-        return (audio | {"waveform": waveform.clamp(-1.0, 1.0)},)
+        return IO.NodeOutput(audio | {"waveform": waveform.clamp(-1.0, 1.0)})
 
 
-class AudioAsLatentNode:
-    DESCRIPTION = "This node allows you to rearrange AUDIO to look like a LATENT. Can be useful if you want to apply some latent operations to AUDIO. Can be reversed with the ACETricks LatentAsAudio node."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("LATENT",)
-
+class AudioAsLatentNode(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "audio": ("AUDIO",),
-                "use_width": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": "When enabled, you'll get a 4 channel with height 1 and the audio audio data in the width dimension, otherwise the opposite.",
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="AudioAsLatent",
+            description="This node allows you to rearrange AUDIO to look like a LATENT. Can be useful if you want to apply some latent operations to AUDIO. Can be reversed with the ACETricks LatentAsAudio node.",
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Boolean.Input(
+                    "use_width",
+                    default=True,
+                    tooltip="When enabled, you'll get a 4 channel with height 1 and the audio audio data in the width dimension, otherwise the opposite.",
                 ),
-            },
-        }
+            ],
+            outputs=[IO.Latent.Output()],
+        )
 
     @classmethod
-    def go(cls, *, audio: dict, use_width: bool) -> tuple:
+    def execute(cls, *, audio: dict, use_width: bool) -> IO.NodeOutput:
         waveform = audio["waveform"].to(device="cpu", copy=True)
         if waveform.ndim == 1:
             waveform = waveform[None, None, ...]
@@ -225,51 +219,45 @@ class AudioAsLatentNode:
         elif waveform.ndim != 3:
             raise ValueError("Unexpected number of dimensions in waveform!")
         waveform = waveform.unsqueeze(2) if use_width else waveform[..., None]
-        return ({"samples": waveform},)
+        return IO.NodeOutput({"samples": waveform})
 
 
-class LatentAsAudioNode:
-    DESCRIPTION = "This node lets you rearrange a LATENT to look like AUDIO. Mainly useful for getting back after using the ACETricks AudioAsLatent node and performing some operations. If you connect the optional audio input it will use whatever non-waveform parameters exist in it (can be stuff like the sample rate), otherwise it will just add sample_rate: 41000 and the waveform."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("AUDIO",)
+class LatentAsAudioNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="LatentAsAudio",
+            description="This node lets you rearrange a LATENT to look like AUDIO. Mainly useful for getting back after using the ACETricks AudioAsLatent node and performing some operations. If you connect the optional audio input it will use whatever non-waveform parameters exist in it (can be stuff like the sample rate), otherwise it will just add sample_rate: 41000 and the waveform.",
+            inputs=[
+                IO.Latent.Input("latent"),
+                IO.Combo.Input(
+                    "values_mode",
+                    options=["rescale", "clamp"],
+                    default="rescale",
+                ),
+                IO.Boolean.Input(
+                    "use_width",
+                    default=True,
+                    tooltip="When enabled, takes the audio data from the first item in the width dimension, otherwise height.",
+                ),
+                IO.Audio.Input(
+                    "audio_opt",
+                    optional=True,
+                    tooltip="Optional audio to use as a reference for sample rate and possibly other values.",
+                ),
+            ],
+            outputs=[IO.Audio.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "latent": ("LATENT",),
-                "values_mode": (
-                    ("rescale", "clamp"),
-                    {"default": "rescale"},
-                ),
-                "use_width": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": "When enabled, takes the audio data from the first item in the width dimension, otherwise height.",
-                    },
-                ),
-            },
-            "optional": {
-                "audio_opt": (
-                    "AUDIO",
-                    {
-                        "tooltip": "Optional audio to use as a reference for sample rate and possibly other values."
-                    },
-                ),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         latent: dict,
         values_mode: str,
         use_width: bool,
         audio_opt: dict | None = None,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         samples = latent["samples"]
         if samples.ndim != 4:
             raise ValueError("Expected a 4D latent but didn't get one")
@@ -282,22 +270,22 @@ class LatentAsAudioNode:
         if values_mode == "clamp":
             result["waveform"] = samples.clamp(-1.0, 1.0)
         elif torch.any(samples.abs() > 1.0):
-            return AudioLevelsNode.go(audio=result, per_channel=False, scale=1.0)
-        return (result,)
+            return AudioLevelsNode.execute(audio=result, per_channel=False, scale=1.0)
+        return IO.NodeOutput(result)
 
 
-class MonoToStereoNode:
-    DESCRIPTION = "Can convert mono AUDIO to stereo. It will leave AUDIO that's already stereo alone. Note: Always adds a batch dimension if it doesn't exist and moves to the CPU device."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("AUDIO",)
+class MonoToStereoNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="MonoToStereo",
+            description="Can convert mono AUDIO to stereo. It will leave AUDIO that's already stereo alone. Note: Always adds a batch dimension if it doesn't exist and moves to the CPU device.",
+            inputs=[IO.Audio.Input("audio")],
+            outputs=[IO.Audio.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {"required": {"audio": ("AUDIO",)}}
-
-    @classmethod
-    def go(cls, *, audio: dict) -> tuple:
+    def execute(cls, *, audio: dict) -> IO.NodeOutput:
         waveform = audio["waveform"].to(device="cpu")
         if waveform.ndim == 2:
             waveform = waveform[None]
@@ -308,10 +296,10 @@ class MonoToStereoNode:
         if channels == 1:
             waveform = waveform.repeat(1, 2, 1)
         audio["waveform"] = waveform
-        return (audio,)
+        return IO.NodeOutput(audio)
 
 
-class SetAudioDtypeNode:
+class SetAudioDtypeNode(IO.ComfyNode):
     DESCRIPTION = "Advanced node that allows the datatype of the audio waveform. The 16 and 8 bit types are not recommended."
     FUNCTION = "go"
     CATEGORY = "audio/acetricks"
@@ -327,83 +315,80 @@ class SetAudioDtypeNode:
     )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "audio": ("AUDIO",),
-                "dtype": (
-                    cls._ALLOWED_DTYPES,
-                    {"default": "float64", "tooltip": "TBD"},
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="SetAudioDtype",
+            description="Advanced node that allows the datatype of the audio waveform. The 16 and 8 bit types are not recommended.",
+            inputs=[
+                IO.Audio.Input("audio"),
+                IO.Combo.Input(
+                    "dtype",
+                    options=list(cls._ALLOWED_DTYPES),
+                    default="float64",
                 ),
-            },
-        }
+            ],
+            outputs=[IO.Audio.Output()],
+        )
 
     @classmethod
-    def go(cls, *, audio: dict, dtype: str) -> tuple[dict]:
+    def execute(cls, *, audio: dict, dtype: str) -> IO.NodeOutput:
         if dtype not in cls._ALLOWED_DTYPES:
             raise ValueError("Bad dtype")
         waveform = audio["waveform"]
         dt = getattr(torch, dtype)
-        if waveform.dtype == dt:
-            return (audio,)
-        return (audio | {"waveform": waveform.to(dtype=dt)},)
+        if waveform.dtype != dt:
+            audio = audio | {"waveform": waveform.to(dtype=dt)}
+        return IO.NodeOutput(audio)
 
 
-class AudioBlendNode:
-    DESCRIPTION = "Blends two AUDIO inputs together. If you have ComfyUI-bleh installed you will have access to many additional blend modes."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("AUDIO",)
-
+class AudioBlendNode(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
+    def define_schema(cls) -> IO.Schema:
         external.ensure_blend_modes()
         if not external.BLEND_MODES:
             raise RuntimeError  # Impossible
-        return {
-            "required": {
-                "audio_a": ("AUDIO",),
-                "audio_b": ("AUDIO",),
-                "audio_b_strength": (
-                    "FLOAT",
-                    {
-                        "default": 0.5,
-                        "min": -1000.0,
-                        "max": 1000.0,
-                    },
+        return schema(
+            node_id="AudioBlend",
+            description="Blends two AUDIO inputs together. If you have ComfyUI-bleh installed you will have access to many additional blend modes.",
+            inputs=[
+                IO.Audio.Input("audio_a"),
+                IO.Audio.Input("audio_b"),
+                IO.Float.Input(
+                    "audio_b_strength",
+                    default=0.5,
+                    min=-9999.0,
+                    max=9999.0,
+                    step=0.001,
                 ),
-                "blend_mode": (
-                    tuple(external.BLEND_MODES.keys()),
-                    {
-                        "default": "lerp",
-                    },
+                IO.Combo.Input(
+                    "blend_mode",
+                    options=list(external.BLEND_MODES),
+                    default="lerp",
                 ),
-                "length_mismatch_mode": (
-                    ("shrink", "blend"),
-                    {
-                        "default": "shrink",
-                        "tooltip": "Shrink mode will return audio matching whatever the shortest input was. Blend will blend up to the shortest input's size and use unblended longer input to fill the rest. Note that this adjustment occurs before blending.",
-                    },
+                IO.Combo.Input(
+                    "length_mismatch_mode",
+                    options=["shrink", "blend"],
+                    default="shrink",
+                    tooltip="Shrink mode will return audio matching whatever the shortest input was. Blend will blend up to the shortest input's size and use unblended longer input to fill the rest. Note that this adjustment occurs before blending.",
                 ),
-                "normalization_mode": (
-                    ("clamp", "levels", "levels_per_channel", "none"),
-                    {
-                        "default": "levels",
-                        "tooltip": "Clamp will just clip the result to ensure it is within the permitted range. Levels will rebalance it so the maximum value is the maximum value for the permitted range. Levels per channel is the same, except the maximum value is determined separately per channel. Setting this to none is not recommended unless you are planning to do your own normalization as it may leave invalid values in the audio latent.",
-                    },
+                IO.Combo.Input(
+                    "normalization_mode",
+                    options=["clamp", "levels", "levels_per_channel", "none"],
+                    default="levels",
+                    tooltip="Clamp will just clip the result to ensure it is within the permitted range. Levels will rebalance it so the maximum value is the maximum value for the permitted range. Levels per channel is the same, except the maximum value is determined separately per channel. Setting this to none is not recommended unless you are planning to do your own normalization as it may leave invalid values in the audio latent.",
                 ),
-                "result_template": (
-                    ("a", "b"),
-                    {
-                        "default": "a",
-                        "tooltip": "AUDIOs contain metadata like sampling rate. The result will be based on the metadata from the audio input you select here, with the blended result as the waveform in it.",
-                    },
+                IO.Combo.Input(
+                    "result_template",
+                    options=["a", "b"],
+                    default="a",
+                    tooltip="AUDIOs contain metadata like sampling rate. The result will be based on the metadata from the audio input you select here, with the blended result as the waveform in it.",
                 ),
-            }
-        }
+            ],
+            outputs=[IO.Audio.Output()],
+        )
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         audio_a: dict,
@@ -413,7 +398,7 @@ class AudioBlendNode:
         length_mismatch_mode: str,
         normalization_mode: str,
         result_template: str,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         wa = fixup_waveform(audio_a["waveform"])
         wb = fixup_waveform(audio_b["waveform"])
         if wa.dtype != wb.dtype:
@@ -422,7 +407,6 @@ class AudioBlendNode:
         if wa.shape[:-1] != wb.shape[:-1]:
             errstr = f"Unexpected batch or channels shape mismatch in audio. audio_a has shape {wa.shape}, audio_b has shape {wb.shape}"
             raise ValueError(errstr)
-        assert BLEND_MODES is not None  # Make static analysis happy.
         blend_function = BLEND_MODES[blend_mode]
         walen, wblen = wa.shape[-1], wb.shape[-1]
         if walen != wblen:
@@ -444,10 +428,10 @@ class AudioBlendNode:
         if normalization_mode == "clamp":
             result = result.clamp_(min=-1.0, max=1.0)
         elif normalization_mode in {"levels", "levels_per_channel"}:
-            result = AudioLevelsNode.go(
+            result = AudioLevelsNode.execute(
                 audio={"waveform": result},
                 scale=1.0,
                 per_channel=normalization_mode == "levels_per_channel",
-            )[0]["waveform"]
+            ).result[0]["waveform"]
         result_audio["waveform"] = result
-        return (result_audio,)
+        return IO.NodeOutput(result_audio)

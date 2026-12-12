@@ -1,57 +1,72 @@
 import torch
+from comfy_api.latest import IO
+
+from ._types import ConditioningACELyrics, schema
 
 SPLIT_KEYS = ("conditioning_lyrics", "lyrics_strength", "audio_codes")
 
 
-class SplitOutLyricsNode:
-    DESCRIPTION = "Allows splitting out lyrics and lyrics strength from ACE-Steps CONDITIONING objects. Note that you will only be able to join it back again if it is the same shape."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("CONDITIONING", "CONDITIONING_ACE_LYRICS")
+class SplitOutLyricsNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="SplitOutLyrics",
+            description="Allows splitting out lyrics and lyrics strength from ACE-Steps CONDITIONING objects. Note that you will only be able to join it back again if it is the same shape.",
+            inputs=[
+                IO.Conditioning.Input("conditioning"),
+                IO.Boolean.Input("add_fake_pooled", default=True),
+            ],
+            outputs=[IO.Conditioning.Output(), ConditioningACELyrics.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "conditioning": ("CONDITIONING",),
-                "add_fake_pooled": ("BOOLEAN", {"default": True}),
-            },
-        }
-
-    @classmethod
-    def go(cls, *, conditioning, add_fake_pooled) -> tuple:
+    def execute(cls, *, conditioning: dict, add_fake_pooled: bool) -> IO.NodeOutput:
         tags_result, lyrics_result = [], []
-        for cond_t, cond_d in conditioning:
-            cond_d = cond_d.copy()
+        for cond_t, cond_d_ in conditioning:
+            cond_d = cond_d_.copy()
             split_d = {k: cond_d.pop(k) for k in SPLIT_KEYS if k in cond_d}
             if add_fake_pooled and cond_d.get("pooled_output") is None:
                 cond_d["pooled_output"] = cond_t.new_zeros(1, 1)
                 split_d["pooled_ouput"] = None
             tags_result.append([cond_t.clone(), cond_d])
             lyrics_result.append(split_d)
-        return (tags_result, lyrics_result)
+        return IO.NodeOutput(tags_result, lyrics_result)
 
 
-class JoinLyricsNode:
-    DESCRIPTION = "Allows joining CONDITIONING_ACE_LYRICS back into CONDITIONING. Will overwrite any lyrics that exist. Must be the same shape as the conditioning the lyrics were split from."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("CONDITIONING",)
+class JoinLyricsNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="JoinLyrics",
+            description="Allows joining CONDITIONING_ACE_LYRICS back into CONDITIONING. Will overwrite any lyrics that exist. Must be the same shape as the conditioning the lyrics were split from.",
+            inputs=[
+                IO.Conditioning.Input("conditioning_tags"),
+                ConditioningACELyrics.Input("conditioning_lyrics"),
+                IO.Combo.Input(
+                    "mode",
+                    options=["matching", "add_missing"],
+                    default="matching",
+                ),
+                IO.Float.Input(
+                    "start_time",
+                    default=0.0,
+                    max=1.0,
+                    min=0.0,
+                    step=0.001,
+                ),
+                IO.Float.Input(
+                    "end_time",
+                    default=1.0,
+                    max=1.0,
+                    min=0.0,
+                    step=0.001,
+                ),
+            ],
+            outputs=[IO.Conditioning.Output()],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "conditioning_tags": ("CONDITIONING",),
-                "conditioning_lyrics": ("CONDITIONING_ACE_LYRICS",),
-                "mode": (("matching", "add_missing"), {"default": "matching"}),
-                "start_time": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0}),
-                "end_time": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0}),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         conditioning_tags: list,
@@ -59,7 +74,7 @@ class JoinLyricsNode:
         mode: str,
         start_time: float,
         end_time: float,
-    ) -> tuple[list]:
+    ) -> IO.NodeOutput:
         ct_len, cl_len = len(conditioning_tags), len(conditioning_lyrics)
         if mode == "add_missing":
             if not cl_len:
@@ -93,32 +108,37 @@ class JoinLyricsNode:
                 strict=False,
             )
         ]
-        return (result,)
+        return IO.NodeOutput(result)
 
 
-class EncodeLyricsNode:
-    DESCRIPTION = "Encode lyrics for ACE-Steps 1.0"
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("CONDITIONING_ACE_LYRICS",)
-
+class EncodeLyricsNode(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "clip": ("CLIP",),
-                "lyrics_strength": (
-                    "FLOAT",
-                    {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.01},
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="EncodeLyrics",
+            description="Encode lyrics for ACE-Step 1.0",
+            inputs=[
+                IO.Clip.Input("clip"),
+                IO.Float.Input(
+                    "lyrics_strength",
+                    default=1.0,
+                    max=100.0,
+                    min=0.0,
+                    step=0.01,
                 ),
-                "lyrics": ("STRING", {"multiline": True, "dynamicPrompts": True}),
-            },
-        }
+                IO.String.Input(
+                    "lyrics",
+                    multiline=True,
+                    dynamic_prompts=True,
+                ),
+            ],
+            outputs=[ConditioningACELyrics.Output()],
+        )
 
     @classmethod
-    def go(cls, *, clip, lyrics_strength: float, lyrics: str) -> tuple:
+    def execute(cls, *, clip, lyrics_strength: float, lyrics: str) -> IO.NodeOutput:
         conditioning = clip.encode_from_tokens_scheduled(
-            clip.tokenize("", lyrics=lyrics)
+            clip.tokenize("", lyrics=lyrics),
         )
         lyrics_result = [
             {
@@ -127,4 +147,4 @@ class EncodeLyricsNode:
             }
             for cond in conditioning
         ]
-        return (lyrics_result,)
+        return IO.NodeOutput(lyrics_result)

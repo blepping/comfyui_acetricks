@@ -12,6 +12,13 @@ from ..llm import LLMSampling, get_token_idxs
 from ..llm_guide import LogitsTopK, TopKGuideConfig
 from ..llm_yue2 import ModelYuE2LLM, YuE2LLMSamplingState, yue2
 from ..yue2_support import MERT2TokenizerAudioEncoderModel
+from ._types import (
+    IO,
+    OCSNoiseType,
+    SonarCustomNoiseType,
+    YuE2TokenizerTopKType,
+    schema,
+)
 
 
 def get_yue2_tokenizer(clip: object) -> object:
@@ -49,31 +56,34 @@ def get_yue2_tokenizer(clip: object) -> object:
     return tokenizer
 
 
-class RawTextEncodeYuE2Node:
-    DESCRIPTION = "Encodes conditioning for YuE2. This needs to be in a specific format. Please see the project README or (simple) reference in the YuE2LLMInference node."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("CONDITIONING", "FLOAT")
-
+class RawTextEncodeYuE2Node(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "clip": ("CLIP",),
-                "prompt": (
-                    "STRING",
-                    {"defaultInput": True, "dynamicPrompts": False, "multiline": True},
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="RawTextEncodeYuE2",
+            description="Encodes conditioning for YuE2. This needs to be in a specific format. Please see the project README or (simple) reference in the YuE2LLMInference node.",
+            inputs=[
+                IO.Clip.Input("clip"),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    dynamic_prompts=False,
+                    tooltip="Prompt to encode. Note that this needs to be in a specific format. Please see the project README or (simple) reference in the YuE2LLMInference node.",
                 ),
-            },
-        }
+            ],
+            outputs=[
+                IO.Conditioning.Output(),
+                IO.Float.Output("frames"),
+            ],
+        )
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         clip: object,
         prompt: str,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         tokenizer = get_yue2_tokenizer(clip)
         tokens = tokenizer.encode(prompt).ids
         abc_start_idx, abc_end_idx, music_start_idx, music_end_idx = get_token_idxs(
@@ -128,12 +138,7 @@ class RawTextEncodeYuE2Node:
         return (conditioning, frames)
 
 
-class YuE2LLMInferenceNode:
-    DESCRIPTION = "Node for LLM inference YuE2's LLM model. Note: The default parameters do not work well for ABC generation. I recommend using the official node parameters as a reference and sampling in stages.\nWARNING: In development, will likely be changed."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("STRING",)
-
+class YuE2LLMInferenceNode(IO.ComfyNode):
     _DEFAULT_YAML = """
 # For reference, YuE2 prompt prefixes for CoT modes:
 #   off   : <|yue2_eod|>Generate music with codec tokens from the given conditions.
@@ -256,65 +261,57 @@ Your lyrics
 """
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "clip": ("CLIP",),
-                "minimum_tokens": ("INT", {"default": 128, "min": 1, "max": 32767}),
-                "maximum_tokens": ("INT", {"default": 8192, "min": 1, "max": 32767}),
-                "verbose_interval": (
-                    "INT",
-                    {
-                        "default": 0,
-                        "min": 0,
-                        "max": 999999,
-                        "tooltip": "When set to a value over 0, will dump the current LLM output to the console at that token interval.",
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="YuE2LLMInference",
+            description="Node for LLM inference YuE2's LLM model. Note: The default parameters do not work well for ABC generation. I recommend using the official node parameters as a reference and sampling in stages.\nWARNING: In development, will likely be changed.",
+            inputs=[
+                IO.Clip.Input("clip"),
+                IO.Int.Input("minimum_tokens", default=128, min=1, max=32767),
+                IO.Int.Input("maximum_tokens", default=8192, min=1, max=32767),
+                IO.Int.Input(
+                    "verbose_interval",
+                    default=0,
+                    min=0,
+                    tooltip="When set to a value over 0, will dump the current LLM output to the console at that token interval.",
                 ),
-                "llm_prompt": (
-                    "STRING",
-                    {
-                        "default": cls._DEFAULT_PROMPT,
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                    },
+                IO.String.Input(
+                    "llm_prompt",
+                    default=cls._DEFAULT_PROMPT,
+                    multiline=True,
+                    dynamic_prompts=False,
                 ),
-                "yaml_params": (
-                    "STRING",
-                    {
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "default": cls._DEFAULT_YAML,
-                        "tooltip": "Parameters that affect sampling, in YAML format.",
-                    },
+                IO.String.Input(
+                    "yaml_params",
+                    default=cls._DEFAULT_YAML,
+                    multiline=True,
+                    dynamic_prompts=False,
+                    tooltip="Parameters that affect sampling, in YAML format.",
                 ),
-            },
-            "optional": {
-                "llm_prompt_negative": (
-                    "STRING",
-                    {
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "tooltip": "Only has an effect when cfg_scale is set to a value other than 1.0.",
-                    },
+                IO.String.Input(
+                    "llm_prompt_negative",
+                    multiline=True,
+                    dynamic_prompts=False,
+                    tooltip="Only has an effect when cfg_scale is set to a value other than 1.0.",
+                    optional=True,
                 ),
-                "custom_noise": (
-                    ("SONAR_CUSTOM_NOISE,OCS_NOISE"),
-                    {
-                        "tooltip": "Optional custom noise input for temperature sampling. Can take custom noise inputs from my ComfyUI-Sonar and comfyui_overly_complicated_sampling node packs. Note: You will probably want to use a noise factor around 0.4 to 0.6 and also make sure that the noise is normalized. This will not work well with noise samplers that care about the sigma.",
-                    },
+                IO.MultiType.Input(
+                    "custom_noise",
+                    types=[SonarCustomNoiseType, OCSNoiseType],
+                    tooltip="Optional custom noise input for temperature sampling. Can take custom noise inputs from my ComfyUI-Sonar and comfyui_overly_complicated_sampling node packs. Note: You will probably want to use a noise factor around 0.4 to 0.6 and also make sure that the noise is normalized. This will not work well with noise samplers that care about the sigma.",
+                    optional=True,
                 ),
-                "tokenizer_topk": (
-                    "YUE2_TOKENIZER_TOPK",
-                    {
-                        "tooltip": "If supplied, will guide sampling using tokenizer logits.",
-                    },
+                YuE2TokenizerTopKType.Input(
+                    "tokenizer_topk",
+                    tooltip="If supplied, will guide sampling using tokenizer logits.",
+                    optional=True,
                 ),
-            },
-        }
+            ],
+            outputs=[IO.String.Output()],
+        )
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         clip: object,
@@ -326,7 +323,7 @@ Your lyrics
         llm_prompt_negative: str | None = None,
         custom_noise: object | None = None,
         tokenizer_topk: tuple[LogitsTopK, ...] | None = None,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         external.ensure_blend_modes()
         params = yaml.safe_load(yaml_params)
         if not isinstance(params, dict):
@@ -453,42 +450,33 @@ Your lyrics
                 output_tokens = output_tokens[start_idx + 1 :]
 
         decoded_outputs = tokenizer.decode(output_tokens)
-        return (decoded_outputs,)
+        return IO.NodeOutput(decoded_outputs)
 
 
-class LoadYuE2TokenizerAudioEncoderNode:
-    DESCRIPTION = "Loader for MERT2 FullSong and MotherSuperior's YuE2 audio tokenizer."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("AUDIO_ENCODER",)
-
+class LoadYuE2TokenizerAudioEncoderNode(IO.ComfyNode):
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
+    def define_schema(cls) -> IO.Schema:
         encoders_list = folder_paths.get_filename_list("audio_encoders")
-        return {
-            "required": {
-                "mert2_fullsong": (
-                    encoders_list,
-                    {
-                        "default": "mert2-fullsong.safetensors",
-                    },
+        return schema(
+            node_id="LoadYuE2TokenizerAudioEncoder",
+            description="Loader for MERT2 FullSong and MotherSuperior's YuE2 audio tokenizer.",
+            inputs=[
+                IO.Combo.Input(
+                    "mert2_fullsong",
+                    options=encoders_list,
+                    default="mert2-fullsong.safetensors",
                 ),
-                "tokenizer_head": (
-                    encoders_list,
-                    {
-                        "default": "tokenizer_head_joint_v9.safetensors",
-                    },
+                IO.Combo.Input(
+                    "tokenizer_head",
+                    options=encoders_list,
+                    default="tokenizer_head_joint_v9.safetensors",
                 ),
-            },
-        }
+            ],
+            outputs=[IO.AudioEncoder.Output()],
+        )
 
     @classmethod
-    def go(
-        cls,
-        *,
-        mert2_fullsong: str,
-        tokenizer_head: str,
-    ) -> tuple[MERT2TokenizerAudioEncoderModel]:
+    def execute(cls, *, mert2_fullsong: str, tokenizer_head: str) -> IO.NodeOutput:
         mert2_fullsong, tokenizer_head = (
             folder_paths.get_full_path_or_raise("audio_encoders", fn)
             for fn in (mert2_fullsong, tokenizer_head)
@@ -497,54 +485,51 @@ class LoadYuE2TokenizerAudioEncoderNode:
             mert2_path=mert2_fullsong,
             tokenizer_head_path=tokenizer_head,
         )
-        return (audio_encoder,)
+        return IO.NodeOutput(audio_encoder)
 
 
-class YuE2AudioToCodesNode:
-    DESCRIPTION = "Converts audio to YuE2 codes. Load the audio encoder with the LoadYuE2TokenizerAudioEncoder node."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("STRING", "YUE2_TOKENIZER_TOPK")
-    OUTPUT_IS_LIST = (True, True)
+class YuE2AudioToCodesNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="YuE2AudioToCodes",
+            description="Converts audio to YuE2 codes. Load the audio encoder with the LoadYuE2TokenizerAudioEncoder node.",
+            inputs=[
+                IO.AudioEncoder.Input(
+                    "audio_encoder",
+                    tooltip="This must be loaded with the ACETricks LoadYuE2TokenizerAudioEncoder node.",
+                ),
+                IO.Audio.Input("audio"),
+                IO.Int.Input(
+                    "tokenizer_topk",
+                    default=0,
+                    min=0,
+                    max=32768,
+                    tooltip="When non-zero, the node will output the top-K logits for each frame.",
+                ),
+                IO.Int.Input(
+                    "pad_frames",
+                    default=0,
+                    min=0,
+                    max=99999,
+                    tooltip="When enabled, left-pads the audio with silence. 25 frames=1 second.",
+                ),
+            ],
+            outputs=[
+                IO.String.Output(is_output_list=True),
+                YuE2TokenizerTopKType.Output(is_output_list=True),
+            ],
+        )
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "audio_encoder": ("AUDIO_ENCODER",),
-                "audio": ("AUDIO",),
-                "tokenizer_topk": (
-                    "INT",
-                    {
-                        "min": 0,
-                        "max": 32768,
-                        "tooltip": "When non-zero, the node will output the top-K logits for each frame.",
-                    },
-                ),
-                "pad_frames": (
-                    "INT",
-                    {
-                        "min": 0,
-                        "max": 99999,
-                        "default": 0,
-                        "tooltip": "When enabled, left-pads the audio with silence. 25 frames=1 second.",
-                    },
-                ),
-            },
-        }
-
-    @classmethod
-    def go(
+    def execute(
         cls,
         *,
         audio_encoder: object,
         audio: dict,
         tokenizer_topk: int,
         pad_frames: int,
-    ) -> tuple[
-        list[str],
-        list[ExecutionBlocker] | list[tuple[LogitsTopK, ...]],
-    ]:
+    ) -> IO.NodeOutput:
         if not isinstance(audio_encoder, MERT2TokenizerAudioEncoderModel):
             raise ValueError(  # noqa: TRY004
                 "Unexpected audio encoder. Use the LoadYuE2TokenizerAudioEncoder node to load the audio encoder.",
@@ -563,7 +548,7 @@ class YuE2AudioToCodesNode:
         batch_size = len(codes_result)
         if not topk_list:
             no_topk_eb = ExecutionBlocker("Returning top-K items was disabled")
-            return (codes_result, [no_topk_eb] * batch_size)
+            return IO.NodeOutput(codes_result, [no_topk_eb] * batch_size)
         cpu_device = torch.device("cpu")
         topk_result = [
             tuple(
@@ -572,4 +557,4 @@ class YuE2AudioToCodesNode:
             )
             for bidx in range(batch_size)
         ]
-        return (codes_result, topk_result)
+        return IO.NodeOutput(codes_result, topk_result)
