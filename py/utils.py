@@ -1,8 +1,18 @@
+import math
 from collections.abc import Callable, Sequence
-from typing import Any, NamedTuple
+from enum import Enum
+from typing import Any, NamedTuple, Self
 
 import torch
 import torch.nn.functional as F  # noqa: N812
+
+
+class Blenum(Enum):
+    @classmethod
+    def build(cls, val: Any) -> Self:
+        if not isinstance(val, (str, cls)):
+            raise TypeError("Bad input type")
+        return getattr(cls, val.strip().upper()) if isinstance(val, str) else val
 
 
 def normalize_to_scale(latent, target_min, target_max, *, dim=(-3, -2, -1)):
@@ -29,6 +39,32 @@ def nanstd(
         dim=dim,
         keepdim=keepdim,
     ).sqrt_()
+
+
+def sigmoid(value: float) -> float:
+    subzero = value < 0
+    z = math.exp(float(value if subzero else -value))
+    return (z if subzero else 1.0) / (1.0 + z)
+
+
+if hasattr(math, "fma"):
+    fma = math.fma
+else:
+
+    def fma(x: float, y: float, z: float) -> float:
+        return (x * y) + z
+
+
+def lerp(a: float, b: float, t: float) -> float:
+    if t == 0:
+        return a
+    if t == 1:
+        return b
+    return fma(b - a, t, a)
+
+
+def smoothstep(value: float, *, x: float = 2.0, y: float = 3.0) -> float:
+    return fma(value**y, x, value**x * -y)
 
 
 def fixup_waveform(

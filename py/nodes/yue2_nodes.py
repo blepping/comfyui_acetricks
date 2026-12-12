@@ -9,13 +9,9 @@ from tokenizers import AddedToken
 
 from .. import external
 from ..llm import LLMSampling, get_token_idxs
-from ..llm_yue2 import (
-    ModelYuE2LLM,
-    TokenizerTopKGuideConfig,
-    YuE2LLMSamplingState,
-    yue2,
-)
-from ..yue2_support import MERT2TokenizerAudioEncoderModel, TokenizerTopK
+from ..llm_guide import LogitsTopK, TopKGuideConfig
+from ..llm_yue2 import ModelYuE2LLM, YuE2LLMSamplingState, yue2
+from ..yue2_support import MERT2TokenizerAudioEncoderModel
 
 
 def get_yue2_tokenizer(clip: object) -> object:
@@ -54,7 +50,7 @@ def get_yue2_tokenizer(clip: object) -> object:
 
 
 class RawTextEncodeYuE2Node:
-    DESCRIPTION = "TBD"
+    DESCRIPTION = "Encodes conditioning for YuE2. This needs to be in a specific format. Please see the project README or (simple) reference in the YuE2LLMInference node."
     FUNCTION = "go"
     CATEGORY = "audio/acetricks"
     RETURN_TYPES = ("CONDITIONING", "FLOAT")
@@ -163,14 +159,7 @@ tokenizer_guide_parameters:
     blend_mode: lerp
     # Blend scale for the guide logits.
     scale: 0.5
-    # Either null or one of the following:
-    #    scale_up: The scale gets multiplied by the progress between start_frame and end_frame.
-    #  scale_down: Same as scale_up, but with the scale inverted.
-    #         sin: Ramps up such that scale reaches the target at 50% of progress (then it descends).
-    #     inv_sin: Like sin, except the scale multiplier starts at 1 and reaches 0 at 50% of progress.
-    schedule: null
-    # Only has an effect when schedule is set. Exponent for progress, applied after the schedule type.
-    schedule_power: 1.0
+    scale_schedule: null
     # When set, clamps the minimum scale to this value. Only useful with scheduling.
     scale_min: null
     # When set, clamps the maximum scale to this value. Only useful with scheduling.
@@ -183,11 +172,7 @@ tokenizer_guide_parameters:
     k_min: 0
     # Negative values mean no restriction.
     k_max: -1
-    # Same options as the schedule parameter below. Schedule scaling applies to the spread
-    # between k_start and k_end. Note that the effect of scaling is basically the inverse of
-    # the guidance blend: Higher top-K means less conformance to the tokenizer audio logits.
     k_schedule: null
-    k_schedule_power: 1.0
     # When non-zero, will align the top guide logit with the YuE2 LLM's logits.
     # At ratio 1.0, the top guide logit will be equal to the top LLM logit.
     align_topk_blend: 0.0
@@ -340,7 +325,7 @@ Your lyrics
         yaml_params: str,
         llm_prompt_negative: str | None = None,
         custom_noise: object | None = None,
-        tokenizer_topk: tuple[TokenizerTopK, ...] | None = None,
+        tokenizer_topk: tuple[LogitsTopK, ...] | None = None,
     ) -> tuple:
         external.ensure_blend_modes()
         params = yaml.safe_load(yaml_params)
@@ -362,7 +347,7 @@ Your lyrics
         tokenizer_guide = (
             None
             if guide_config is None
-            else TokenizerTopKGuideConfig.build(**guide_config)._replace(
+            else TopKGuideConfig.build(**guide_config)._replace(
                 topk_chunks=tokenizer_topk,
             )
         )
@@ -394,6 +379,7 @@ Your lyrics
             eos_token_id = yue2.ABC_END
 
         hidden_cfg_scale = sampling_params.pop("hidden_cfg_scale", 1.0)
+        hidden_cfg_renorm = bool(sampling_params.pop("hidden_cfg_renorm", True))
         hidden_cfg_blend_mode = (
             sampling_params.pop("hidden_cfg_blend_mode", None)
             if hidden_cfg_scale != 1
@@ -438,6 +424,7 @@ Your lyrics
                 hidden_cfg_scale=hidden_cfg_scale,
                 hidden_cfg_blend_function=hidden_cfg_blend_function,
                 hidden_cfg_cond=hidden_cfg_cond,
+                hidden_cfg_renorm=hidden_cfg_renorm,
             ),
             state_class=partial(
                 YuE2LLMSamplingState,
@@ -534,13 +521,13 @@ class YuE2AudioToCodesNode:
                         "tooltip": "When non-zero, the node will output the top-K logits for each frame.",
                     },
                 ),
-                "pad_seconds": (
-                    "FLOAT",
+                "pad_frames": (
+                    "INT",
                     {
-                        "min": 0.0,
-                        "max": 9999.0,
-                        "default": 1.0,
-                        "tooltip": "When enabled, left-pads the audio with silence. The padded section is stripped from the output.",
+                        "min": 0,
+                        "max": 99999,
+                        "default": 0,
+                        "tooltip": "When enabled, left-pads the audio with silence. 25 frames=1 second.",
                     },
                 ),
             },
@@ -553,10 +540,10 @@ class YuE2AudioToCodesNode:
         audio_encoder: object,
         audio: dict,
         tokenizer_topk: int,
-        pad_seconds: float,
+        pad_frames: int,
     ) -> tuple[
         list[str],
-        list[ExecutionBlocker] | list[tuple[TokenizerTopK, ...]],
+        list[ExecutionBlocker] | list[tuple[LogitsTopK, ...]],
     ]:
         if not isinstance(audio_encoder, MERT2TokenizerAudioEncoderModel):
             raise ValueError(  # noqa: TRY004
@@ -566,6 +553,7 @@ class YuE2AudioToCodesNode:
             waveform=audio["waveform"],
             sample_rate=audio["sample_rate"],
             save_topk=tokenizer_topk,
+            pad_frames=pad_frames,
         )
         codes = codes.to(device="cpu", dtype=torch.int32)
         codes_result = [

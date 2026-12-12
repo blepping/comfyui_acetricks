@@ -1,4 +1,4 @@
-from typing import Any, NamedTuple, Self
+from typing import Self
 
 import torch
 from comfy import model_management, model_patcher, ops, storage
@@ -9,40 +9,7 @@ from comfy.audio_encoders.sheetsage2 import sliding_window_plan
 from comfy.ldm.modules.attention import optimized_attention_for_device
 from torch import nn
 
-
-class TokenizerTopK(NamedTuple):
-    frame_offset: int
-    f_start: int
-    f_end: int
-    indices: torch.Tensor
-    values: torch.Tensor
-
-    @property
-    def batch_size(self) -> int:
-        return self.indices.shape[0]
-
-    @property
-    def last_frame(self):
-        return max(0, self.frame_offset + self.f_end - 1)
-
-    def get_batch(self, idx: int) -> Self:
-        b_slice = slice(idx, idx + 1)
-        return self._replace(indices=self.indices[b_slice], values=self.values[b_slice])
-
-    def clone(self) -> Self:
-        return self._replace(indices=self.indices.clone(), values=self.values.clone())
-
-    def to(
-        self,
-        *,
-        device: torch.device | str | None = None,
-        dtype: torch.dtype | None = None,
-        copy: bool = False,
-    ) -> Self:
-        return self._replace(
-            indices=self.indices.to(device=device, copy=copy),
-            values=self.values.to(device=device, dtype=dtype, copy=copy),
-        )
+from .llm_guide import LogitsTopK
 
 
 class MERT2Encoder(mert2.MERT2):
@@ -213,7 +180,7 @@ class MERT2TokenizerAudioEncoderModel(audio_encoders.AudioEncoderModel):
         lookahead_size: float = 0.0,
         use_log_softmax: bool = True,
         eps: float | None = None,
-    ) -> tuple[torch.Tensor, list[TokenizerTopK]]:
+    ) -> tuple[torch.Tensor, list[LogitsTopK]]:
         tokenizer_head = self.model.tokenizer_head
         if normalize:
             if eps is None:
@@ -250,7 +217,7 @@ class MERT2TokenizerAudioEncoderModel(audio_encoders.AudioEncoderModel):
                 logits -= logits.min(dim=-1, keepdim=True).values
             tk_vals, tk_idxs = torch.topk(logits, k=save_topk, dim=-1)
             topk_list.append(
-                TokenizerTopK(
+                LogitsTopK(
                     frame_offset=start,
                     f_start=f_start,
                     f_end=f_end,
@@ -267,6 +234,7 @@ class MERT2TokenizerAudioEncoderModel(audio_encoders.AudioEncoderModel):
         waveform: torch.Tensor,
         sample_rate: float,
         save_topk: int = 0,
+        pad_frames: int = 0,
         mert2_window_size: float = 512.0,
         mert2_overlap_size: float = 0.0,
         mert2_lookahead_size: float = 0.0,
@@ -274,7 +242,7 @@ class MERT2TokenizerAudioEncoderModel(audio_encoders.AudioEncoderModel):
         tokenizer_window_size: float = 512.0,
         tokenizer_overlap_size: float = 0.0,
         tokenizer_lookahead_size: float = 0.0,
-    ) -> tuple[torch.Tensor, list[TokenizerTopK]]:
+    ) -> tuple[torch.Tensor, list[LogitsTopK]]:
         sr = 24000.0
         model_management.load_model_gpu(self.patcher)
         device = self.load_device
@@ -287,6 +255,16 @@ class MERT2TokenizerAudioEncoderModel(audio_encoders.AudioEncoderModel):
         waveform = waveform.float().mean(dim=1).to(device=device)
         if sample_rate != sr:
             waveform = resample_audio(waveform, sample_rate, sr)
+        if pad_frames > 0:
+            waveform = torch.cat(
+                (
+                    waveform.new_zeros(
+                        (*waveform.shape[:-1], int((sr / 25) * pad_frames)),
+                    ),
+                    waveform,
+                ),
+                dim=-1,
+            )
         feat = self.get_mert2_feats(
             waveform=waveform,
             window_size=mert2_window_size,

@@ -380,13 +380,16 @@ class CFGExtLogitsProcessor(transformers.LogitsProcessor):
         else:
             plausibility_mask = None
         cond, uncond = self._to_guidance_space(cond, uncond)
-        if self.blend_strategy == "diff":
+        if self.blend_strategy in ("diff", None):
             blend_b = cond - uncond
+            if self.blend_strategy is None:
+                blend_b += cond
+                blend = blend - 1.0
         elif self.blend_strategy == "cfg":
-            blend_b = self.simple_cfg(cond, uncond, self.guidance_scale)
+            blend_b = self.simple_cfg(uncond, cond, self.guidance_scale)
             blend = 1.0
         else:
-            blend_b = uncond
+            raise ValueError("Unhandled blend strategy")
         result[mask] = self.blend_function(
             cond.reshape(fake_shape),
             blend_b.reshape(fake_shape),
