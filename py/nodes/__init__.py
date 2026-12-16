@@ -76,5 +76,4 @@ async def _get_node_list() -> list[type[IO.ComfyNode]]:
         WaveformNode,
         YuE2AudioToCodesNode,
         YuE2LLMInferenceNode,
-        Fix25hzNode,
     ]
