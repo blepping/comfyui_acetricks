@@ -3,7 +3,7 @@ import contextlib
 import torch
 
 from ..ace_utils import LATENT_TIME_MULTIPLIER, LATENT_TIME_MULTIPLIER_15
-from ..utils import parse_audio_codes
+from ..utils import audio_codes_to_string, parse_audio_codes
 from ._types import IO, schema
 
 
@@ -46,7 +46,8 @@ class MaskNode(IO.ComfyNode):
     def define_schema(cls) -> IO.Schema:
         return schema(
             node_id="Mask",
-            description="Can be used to create a mask based on time and frequency bands",
+            display_name="ACETricks Mask (ACE 1.0)",
+            description="Can be used to create a mask for ACE-Step 1.0 based on time and frequency bands",
             inputs=[
                 IO.Float.Input("seconds", default=120.0, min=1.0, step=0.01),
                 IO.Float.Input(
@@ -141,8 +142,8 @@ class CutAudioCodesNode(IO.ComfyNode):
                 IO.String.Input(
                     "framerate_hz",
                     default="ace15",
-                    placeholder="Enter hz or a preset: ace15, yue2",
-                    tooltip="Used when setting a time-based time_mode. ACE-Step 1.5 uses 5hz (5.0), YuE2 uses 25hz (25.0). You may also enter a preset name. Available presets: ace15, yue2",
+                    placeholder="Enter hz or a preset: ace15, yue2, aceflash",
+                    tooltip="Used when setting a time-based time_mode. ACE-Step 1.5 uses 5hz (5.0), YuE2 and ACE Music v1 Flash use 25hz (25.0). You may also enter a preset name. Available presets: ace15, yue2, aceflash",
                 ),
                 IO.String.Input(
                     "audio_codes",
@@ -222,6 +223,7 @@ class CutAudioCodesNode(IO.ComfyNode):
             presets = {
                 "ace15": 5.0,
                 "yue2": 25.0,
+                "aceflash": 25.0,
             }
             fr = presets.get(framerate_hz)
             if fr is None and framerate_hz:
@@ -258,21 +260,9 @@ class CutAudioCodesNode(IO.ComfyNode):
         time_range = end - start if start < end else 0.0
         codes_slice = codes[start_idx:end_idx]
         output_length = len(codes_slice)
-        codes_gen = (
-            (f"<|audio_code_{c}|>" for c in codes_slice)
-            if output_mode == "tokens"
-            else (str(c) for c in codes_slice)
-        )
-        delim = (
-            ""
-            if output_mode == "tokens"
-            else (" " if output_mode == "integers_spacesep" else ", ")
-        )
-        result = delim.join(codes_gen)
-        if output_mode == "json":
-            result = f"[{result}]"
+        codes_string = audio_codes_to_string(codes_slice, output_mode=output_mode)
         return IO.NodeOutput(
-            result,
+            codes_string,
             n_codes,
             output_length,
             start_idx,

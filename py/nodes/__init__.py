@@ -15,12 +15,14 @@ from .audio_nodes import (
     AudioBlendNode,
     AudioFromBatchNode,
     AudioLevelsNode,
+    Fix25hzNode,
     LatentAsAudioNode,
     MonoToStereoNode,
     SetAudioDtypeNode,
     WaveformNode,
 )
 from .cond_nodes import (
+    CondExtractAudioCodesNode,
     EncodeLyricsNode,
     JoinLyricsNode,
     SplitOutLyricsNode,
@@ -54,6 +56,7 @@ async def _get_node_list() -> list[type[IO.ComfyNode]]:
         AudioLevelsNode,
         JoinLyricsNode,
         SplitOutLyricsNode,
+        CondExtractAudioCodesNode,
         CutAudioCodesNode,
         EmptyAce15LatentFromConditioningNode,
         EncodeLyricsNode,
@@ -73,4 +76,5 @@ async def _get_node_list() -> list[type[IO.ComfyNode]]:
         WaveformNode,
         YuE2AudioToCodesNode,
         YuE2LLMInferenceNode,
+        Fix25hzNode,
     ]

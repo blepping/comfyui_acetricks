@@ -130,6 +130,26 @@ def parse_audio_codes(
     return audio_codes
 
 
+def audio_codes_to_string(
+    audio_codes: Sequence[int],
+    *,
+    output_mode: str = "tokens",
+) -> str:
+    audio_codes = tuple(audio_codes)
+    codes_gen = (
+        (f"<|audio_code_{c}|>" for c in audio_codes)
+        if output_mode == "tokens"
+        else (str(c) for c in audio_codes)
+    )
+    delim = (
+        ""
+        if output_mode == "tokens"
+        else (" " if output_mode == "integers_spacesep" else ", ")
+    )
+    result = delim.join(codes_gen)
+    return f"[{result}]" if output_mode == "json" else result
+
+
 class TieredBlendWrapper:
     def __init__(
         self,

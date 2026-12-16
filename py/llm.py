@@ -843,6 +843,8 @@ class ModelLLM:
         self,
         ids: Sequence[Sequence[int]],
     ) -> tuple[tuple[int, ...], ...]:
+        if not isinstance(self.pad_token, int):
+            raise RuntimeError("Pad token not set")  # noqa: TRY004
         max_len = max(len(tids) for tids in ids)
         pad_token = self.pad_token
         return tuple((pad_token,) * (max_len - len(tids)) for tids in ids)
