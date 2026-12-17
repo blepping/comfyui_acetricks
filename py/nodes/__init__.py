@@ -15,7 +15,6 @@ from .audio_nodes import (
     AudioBlendNode,
     AudioFromBatchNode,
     AudioLevelsNode,
-    Fix25hzNode,
     LatentAsAudioNode,
     MonoToStereoNode,
     SetAudioDtypeNode,

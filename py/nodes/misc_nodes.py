@@ -116,23 +116,6 @@ class MaskNode(IO.ComfyNode):
 
 
 class CutAudioCodesNode(IO.ComfyNode):
-    DESCRIPTION = (
-        "Can be used to select a range of audio codes based on time or indexes."
-    )
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("STRING", "INT", "INT", "INT", "INT", "FLOAT", "FLOAT", "FLOAT")
-    RETURN_NAMES = (
-        "parsed_codes",
-        "input_length",
-        "output_length",
-        "start_index",
-        "end_index",
-        "time",
-        "start_time",
-        "end_time",
-    )
-
     @classmethod
     def define_schema(cls) -> IO.Schema:
         return schema(

@@ -300,11 +300,6 @@ class MonoToStereoNode(IO.ComfyNode):
 
 
 class SetAudioDtypeNode(IO.ComfyNode):
-    DESCRIPTION = "Advanced node that allows the datatype of the audio waveform. The 16 and 8 bit types are not recommended."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("AUDIO",)
-
     _ALLOWED_DTYPES = (
         "float64",
         "float32",
