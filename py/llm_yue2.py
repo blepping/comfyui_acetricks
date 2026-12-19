@@ -227,5 +227,10 @@ class YuE2LLMSamplingState(llm.CustomNoiseLLMSamplingState):
         if tokenizer_guide is not None:
             self.logits_processors.insert(
                 tokenizer_guide.processor_index,
-                TopKGuideLogitsProcessor(guide=tokenizer_guide),
+                TopKGuideLogitsProcessor(
+                    guide=tokenizer_guide,
+                    codec_start=yue2.CODEC_OFFSET,
+                    codec_size=yue2.CODEC_SIZE,
+                    end_tokens=(yue2.MUSIC_END,),
+                ),
             )

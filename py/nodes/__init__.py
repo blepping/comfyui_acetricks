@@ -10,6 +10,7 @@ from .ace15_nodes import (
     RawTextEncodeAce15Node,
     TextEncodeAce15Node,
 )
+from .aceflash_nodes import ACEFlashLLMInferenceNode
 from .audio_nodes import (
     AudioAsLatentNode,
     AudioBlendNode,
@@ -49,6 +50,7 @@ async def _get_node_list() -> list[type[IO.ComfyNode]]:
         Ace15LatentToAudioCodesNode,
         Ace15LLMInferenceNode,
         Ace15LMHintsToLatentForVisualizationNode,
+        ACEFlashLLMInferenceNode,
         AudioAsLatentNode,
         AudioBlendNode,
         AudioFromBatchNode,

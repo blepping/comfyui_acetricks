@@ -25,7 +25,7 @@ def get_token_idxs(tokens: Sequence[int], *args: int) -> tuple[int | None, ...]:
     for tid in args:
         try:
             result.append(tokens.index(tid))
-        except ValueError:  # noqa: PERF203
+        except ValueError:
             result.append(None)
     return tuple(result)
 
@@ -1045,9 +1045,8 @@ class LLMSampling(BaseLLMSampling):
                 ),
             ):
                 tqdm.write(f"  - Batch {bidx}:")
-                decoded = self.tokenizer.decode(
-                    [*ctoks[-self.verbose_interval :], ntok],
-                )
+                decode_chunk = [*ctoks[-self.verbose_interval :], ntok]
+                decoded = self.tokenizer.decode(decode_chunk)
                 tqdm.write(decoded)
             tqdm.write("###### END LLM sampling output ######\n")
 

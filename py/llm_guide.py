@@ -516,9 +516,19 @@ class TopKGuideConfig(NamedTuple):
 
 
 class TopKGuideLogitsProcessor(transformers.LogitsProcessor):
-    def __init__(self, *, guide: TopKGuideConfig):
+    def __init__(
+        self,
+        *,
+        guide: TopKGuideConfig,
+        codec_start: int,
+        codec_size: int = 32768,
+        end_tokens: tuple[int, ...] = (),
+    ):
         super().__init__()
         self.guide = guide
+        self.codec_start = codec_start
+        self.codec_size = codec_size
+        self.end_tokens = end_tokens
 
     @staticmethod
     def _log_softmax_scores(
@@ -657,7 +667,8 @@ class TopKGuideLogitsProcessor(transformers.LogitsProcessor):
             tk_chunk = g.slice_k(tk_chunk=tk_chunk, progress=k_progress)
             maybe_chunk = bool(tk_chunk)
         matched = bool(maybe_chunk)
-        codec_slice = slice(yue2.CODEC_OFFSET, yue2.CODEC_OFFSET + yue2.CODEC_SIZE)
+        codec_slice = slice(self.codec_start, self.codec_start + self.codec_size)
+        # codec_slice = slice(yue2.CODEC_OFFSET, yue2.CODEC_OFFSET + yue2.CODEC_SIZE)
         scores = scores.clone()
         if g.convert_scores and g.always_convert_scores:
             codec_scores = self._log_softmax_scores(scores[..., codec_slice])
@@ -682,5 +693,7 @@ class TopKGuideLogitsProcessor(transformers.LogitsProcessor):
             codec_scores=codec_scores,
         )
         if not g.allow_end_token:
-            scores[..., yue2.MUSIC_END] = -math.inf
+            for etid in self.end_tokens:
+                scores[..., etid] = -math.inf
+                # scores[..., yue2.MUSIC_END] = -math.inf
         return scores
