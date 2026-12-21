@@ -1,3 +1,4 @@
+from collections import deque
 from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any, NamedTuple, Self
@@ -17,34 +18,81 @@ from . import llm
 from .llm_guide import TopKGuideLogitsProcessor
 
 
-class Anderson(NamedTuple):
-    x_next: torch.Tensor
+class AndersonHistoryItem(NamedTuple):
+    valid: torch.Tensor
+    x: torch.Tensor
+    g: torch.Tensor
+    f: torch.Tensor
+
+
+class AndersonAccelerationResult(NamedTuple):
+    x_next: torch.Tensor | None = None
     jump_ratio: torch.Tensor | None = None
     clamped: torch.Tensor | None = None
     active_count: torch.Tensor | None = None
 
-    @classmethod
-    def step(
-        cls,
-        xs: list[torch.Tensor],
-        gs: list[torch.Tensor],
-        fs: list[torch.Tensor],
-        hist_valid: list[torch.Tensor],
+
+class AndersonAcceleration(NamedTuple):
+    # 0 = off, 1 = Aitken/secant, 2..5 = AA(m)
+    memory: int = 0
+    # 1.0 = full AA, <1 = damped, >1 = over-relaxed
+    beta: float = 1.0
+    # first core pass index where AA can fire (>= 2)
+    start: int = 2
+    # scale-invariant Tikhonov regularization
+    reg: float = 1e-06
+    # max jump ratio relative to ||f|| (0 = off)
+    safeguard: float = 5.0
+    # clear history if ||f|| grows by > ratio (0 = off)
+    restart_ratio: float = 2.0
+    # apply AA jump after last core pass before coda
+    apply_final: bool = True
+
+    # Mutates history and history item tensors in-place.
+    def update_history(
+        self,
         *,
-        beta: float,
-        reg: float,
-        safeguard: float,
-        solve_dtype: torch.dtype,
+        hist: deque[AndersonHistoryItem],
+        x_in: torch.Tensor,
+        g: torch.Tensor,
+        f: torch.Tensor,
+        f_norm: torch.Tensor,
+        true_flag: torch.Tensor,
+        prev_f_norm: torch.Tensor | None = None,
+    ) -> None:
+        if self.restart_ratio > 0.0 and prev_f_norm is not None:
+            keep = torch.isfinite(f_norm).bitwise_and_(
+                f_norm <= (prev_f_norm * self.restart_ratio),
+            )
+            for hitem in hist:
+                hitem.valid.bitwise_and_(keep)
+        hist.append(
+            AndersonHistoryItem(
+                valid=true_flag.clone(),
+                x=x_in,
+                g=g,
+                f=f,
+            ),
+        )
+
+    def step(
+        self,
+        hist: deque[AndersonHistoryItem],
+        *,
+        solve_dtype: torch.dtype = torch.float64,
         return_metrics: bool = False,
-    ) -> Self:
-        k = len(fs) - 1
-        df = torch.stack([fs[i + 1] - fs[i] for i in range(k)], dim=1).to(solve_dtype)
-        f_last = fs[-1].to(solve_dtype)
-        g_last = gs[-1].to(solve_dtype)
+    ) -> AndersonAccelerationResult:
+        beta, reg, safeguard = self.beta, self.reg, self.safeguard
+        k = len(hist) - 1
+        df = torch.stack([hist[i + 1].f - hist[i].f for i in range(k)], dim=1).to(
+            solve_dtype,
+        )
+        f_last = hist[-1].f.to(solve_dtype)
+        g_last = hist[-1].g.to(solve_dtype)
 
         # Active difference columns (both endpoints must belong to the current restart segment).
         col_mask = torch.stack(
-            [hist_valid[i] & hist_valid[i + 1] for i in range(k)],
+            tuple(hist[i].valid & hist[i + 1].valid for i in range(k)),
         ).to(solve_dtype)
         active_count = col_mask.sum()
         active = active_count > 0
@@ -59,7 +107,7 @@ class Anderson(NamedTuple):
         gram += torch.diag(diag_shift)
         rhs = df.T @ f_last
 
-        if gram.device.type in {"cuda", "cpu"}:
+        if gram.device.type in ("cuda", "cpu"):
             gamma, info = torch.linalg.solve_ex(gram, rhs, check_errors=False)
             valid = (active & (info == 0)).bitwise_and_(torch.isfinite(gamma).all())
         else:
@@ -68,25 +116,27 @@ class Anderson(NamedTuple):
                 gamma = torch.linalg.solve(gram, rhs)
                 valid = active & torch.isfinite(gamma).all()
             except torch.linalg.LinAlgError:
-                gamma = rhs.new_zeros(k)
-                valid = active.new_zeros(())
+                gamma, valid = rhs.new_zeros(k), active.new_zeros(())
 
         gamma = torch.where(valid, gamma, torch.zeros_like(gamma))
         dg = (
-            torch.stack(tuple(gs[i + 1] - gs[i] for i in range(k)), dim=1)
+            torch.stack(tuple(hist[i + 1].g - hist[i].g for i in range(k)), dim=1)
             .to(solve_dtype)
             .mul_(col_mask)
         )
         if beta == 1.0:
-            x_next = g_last - dg @ gamma
+            x_next = dg @ gamma
+            x_next = torch.sub(g_last, x_next, out=x_next)
         else:
             dx = (
-                torch.stack(tuple(xs[i + 1] - xs[i] for i in range(k)), dim=1)
+                torch.stack(tuple(hist[i + 1].x - hist[i].x for i in range(k)), dim=1)
                 .to(solve_dtype)
                 .mul_(col_mask)
             )
-            x_aa = xs[-1].to(solve_dtype) - dx @ gamma
-            g_aa = g_last - dg @ gamma
+            x_aa = dx @ gamma
+            x_aa = torch.sub(hist[-1].x.to(solve_dtype), x_aa, out=x_aa)
+            g_aa = dg @ gamma
+            g_aa = torch.sub(g_last, g_aa, out=g_aa)
             x_next = g_aa.sub_(x_aa).mul_(beta).add_(x_aa)
 
         valid &= torch.isfinite(x_next).all()
@@ -110,9 +160,8 @@ class Anderson(NamedTuple):
             res_norm = None
             clamped = valid.new_zeros(())
 
-        x_next = x_next.float()
         if not return_metrics:
-            return cls(x_next=x_next)
+            return AndersonAccelerationResult(x_next=x_next)
 
         if res_norm is None:
             res_norm = torch.linalg.vector_norm(f_last)
@@ -120,12 +169,15 @@ class Anderson(NamedTuple):
             res_norm.clamp_min_(1e-30),
         )
         jump_ratio = torch.where(valid, jump_ratio, torch.zeros_like(jump_ratio))
-        return cls(
+        return AndersonAccelerationResult(
             x_next=x_next,
             jump_ratio=jump_ratio,
             clamped=clamped,
             active_count=active_count.to(torch.long),
         )
+
+
+DEFAULT_ANDERSON_ACCELERATION = AndersonAcceleration()
 
 
 class _AceBranch:
@@ -206,16 +258,11 @@ class _AceBranch:
         self,
         token_id: int,
         *,
+        aa: AndersonAcceleration,
         step_idx: int,
         branch_idx: int,
         trace: bool = False,
-        aa_memory: int = 0,
-        aa_beta: float = 1.0,
-        aa_start: int = 2,
-        aa_reg: float = 1e-6,
-        aa_safeguard: float = 5.0,
-        aa_restart_ratio: float = 2.0,
-        aa_apply_final: bool = True,
+        fp32_master: bool = False,
     ) -> list[dict[str, float]]:
         lm = self.lm
         caches = self.cache.caches
@@ -245,19 +292,84 @@ class _AceBranch:
         write = anchor = norm = None
         eps = 1e-6
 
-        use_aa = aa_memory > 0 and len(core_starts) >= 3
-        max_hist = aa_memory + 1
+        use_aa = aa.memory > 0 and len(core_starts) >= 3
+        max_hist = aa.memory + 1
         solve_dtype = torch.float64 if device.type != "mps" else torch.float32
-        xs: list[torch.Tensor] = []
-        gs: list[torch.Tensor] = []
-        fs: list[torch.Tensor] = []
-        hist_valid: list[torch.Tensor] = []
+        ahist: deque[AndersonHistoryItem] = deque(maxlen=max_hist)
         true_flag = torch.ones((), dtype=torch.bool, device=device)
         x_in: torch.Tensor | None = None
+        x_master: torch.Tensor | None = None
         prev_g: torch.Tensor | None = None
         prev_delta: torch.Tensor | None = None
         prev_f_norm: torch.Tensor | None = None
         records: list[dict[str, float]] = []
+
+        def update_records(
+            *,
+            step_idx: int,
+            branch_idx: int,
+            pass_idx: int,
+            x_in: torch.Tensor,
+            g: torch.Tensor,
+            aa_result: AndersonAccelerationResult | None = None,
+        ) -> None:
+            nonlocal prev_delta
+            if not trace or prev_g is None or anchor is None or norm is None:
+                return
+            delta = g - prev_g
+            d_norm = torch.linalg.vector_norm(delta).item()
+            h_norm = torch.linalg.vector_norm(prev_g).item()
+            res_rel = (
+                f_norm
+                / torch.linalg.vector_norm(x_in).clamp_min_(
+                    eps,
+                )
+            ).item()
+            rel_step = d_norm / max(eps, h_norm)
+            cos_state = F.cosine_similarity(
+                g[None],
+                prev_g[None],
+            ).item()
+            anc = anchor[0, 0]
+            anc_n = norm[0, 0]
+            d_par = (delta * anc).sum() / anc_n * anc
+            perp_frac = torch.linalg.vector_norm(
+                delta - d_par,
+            ).item() / max(eps, d_norm)
+            aa_jump_t, aa_clamped_t, aa_k_t = (
+                (
+                    aa_result.jump_ratio,
+                    aa_result.clamped,
+                    aa_result.active_count,
+                )
+                if aa_result is not None
+                else (None, None, None)
+            )
+            rec = {
+                "step": step_idx,
+                "branch": branch_idx,
+                "pass": pass_idx,
+                "res": res_rel,
+                "rel_step": rel_step,
+                "cos_state": cos_state,
+                "perp_frac": perp_frac,
+                "cos_vel": float("nan"),
+                "vel_ratio": float("nan"),
+                "aa_k": int(aa_k_t.item()) if aa_k_t is not None else 0,
+                "aa_jump": aa_jump_t.item() if aa_jump_t is not None else 0.0,
+                "aa_clamped": bool(aa_clamped_t.item())
+                if aa_clamped_t is not None
+                else False,
+            }
+            if prev_delta is not None:
+                pd_norm = prev_delta.norm().clamp_min_(eps).item()
+                rec["cos_vel"] = F.cosine_similarity(
+                    delta[None],
+                    prev_delta[None],
+                ).item()
+                rec["vel_ratio"] = d_norm / pd_norm
+            records.append(rec)
+            prev_delta = delta
 
         try:
             with (
@@ -287,6 +399,9 @@ class _AceBranch:
                 def inject(visit: int) -> None:
                     nonlocal write, anchor, norm
                     first = visit == 8
+                    src = (
+                        initial if first else (x_master if x_master is not None else x)
+                    )
                     if first:
                         write = lm.projection(x).mul_(
                             ops.cast_to_input(
@@ -297,10 +412,7 @@ class _AceBranch:
                         )
                         anchor = write.float()
                         norm = anchor.square().sum(-1, keepdim=True).clamp_min_(eps)
-                    value = (
-                        (initial if first else x)
-                        * ops.cast_to_input(lm.decay, x, copy=False)
-                    ).float()
+                    value = (src * ops.cast_to_input(lm.decay, x, copy=False)).float()
                     torch.add(
                         (
                             value
@@ -349,118 +461,60 @@ class _AceBranch:
                             pass_idx = (visit_end - 15) // 8
                             is_last = visit_end == last_core_end
                             g = x[0, 0].to(dtype=torch.float32, copy=True)
-                            aa_k_t = None
-                            aa_jump_t = None
-                            aa_clamped_t = None
+                            aa_result = None
 
                             if x_in is None:
-                                x_in = g
-                                prev_g = g
+                                x_in = prev_g = g
                             else:
                                 f = g - x_in
                                 f_norm = torch.linalg.vector_norm(f)
 
                                 if use_aa:
+                                    aa.update_history(
+                                        hist=ahist,
+                                        true_flag=true_flag,
+                                        x_in=x_in,
+                                        f=f,
+                                        g=g,
+                                        f_norm=f_norm,
+                                        prev_f_norm=prev_f_norm,
+                                    )
                                     if (
-                                        aa_restart_ratio > 0.0
-                                        and prev_f_norm is not None
+                                        len(ahist) >= 2
+                                        and pass_idx >= aa.start
+                                        and (not is_last or aa.apply_final)
                                     ):
-                                        bad = (
-                                            torch.isfinite(f_norm)
-                                            .bitwise_not_()
-                                            .bitwise_or_(
-                                                f_norm
-                                                > (prev_f_norm * aa_restart_ratio),
+                                        aa_result = aa.step(
+                                            ahist,
+                                            solve_dtype=solve_dtype,
+                                            return_metrics=trace,
+                                        )
+                                        x.copy_(
+                                            aa_result.x_next.to(dtype=dtype).view_as(x),  # ty: ignore[missing-union-attribute]
+                                        )
+                                        if fp32_master and aa_result.x_next is not None:
+                                            x_in = aa_result.x_next
+                                            x_master = x_in.view_as(x)
+                                        else:
+                                            x_in = x[0, 0].to(
+                                                dtype=torch.float32,
+                                                copy=True,
                                             )
-                                        )
-                                        keep = bad.bitwise_not_()  # ??
-                                        hist_valid = [v & keep for v in hist_valid]
-                                    hist_valid.append(true_flag)
-                                    xs.append(x_in)
-                                    gs.append(g)
-                                    fs.append(f)
-                                    if len(fs) > max_hist:
-                                        del xs[0], gs[0], fs[0], hist_valid[0]
-
-                                    if (
-                                        len(fs) >= 2
-                                        and pass_idx >= aa_start
-                                        and (not is_last or aa_apply_final)
-                                    ):
-                                        x_next, aa_jump_t, aa_clamped_t, aa_k_t = (
-                                            Anderson.step(
-                                                xs,
-                                                gs,
-                                                fs,
-                                                hist_valid,
-                                                beta=aa_beta,
-                                                reg=aa_reg,
-                                                safeguard=aa_safeguard,
-                                                solve_dtype=solve_dtype,
-                                                return_metrics=trace,
-                                            )
-                                        )
-                                        x.copy_(x_next.to(dtype=dtype).view_as(x))
-                                        x_in = x[0, 0].to(
-                                            dtype=torch.float32,
-                                            copy=True,
-                                        )
+                                        aa_result = aa_result._replace(x_next=None)
                                     else:
                                         x_in = g
                                 else:
                                     x_in = g
                                 prev_f_norm = f_norm
-
-                                if trace and prev_g is not None:
-                                    delta = g - prev_g
-                                    d_norm = torch.linalg.vector_norm(delta).item()
-                                    h_norm = torch.linalg.vector_norm(prev_g).item()
-                                    res_rel = (
-                                        f_norm
-                                        / torch.linalg.vector_norm(x_in).clamp_min_(eps)
-                                    ).item()
-                                    rel_step = d_norm / max(eps, h_norm)
-                                    cos_state = F.cosine_similarity(
-                                        g[None],
-                                        prev_g[None],
-                                    ).item()
-                                    anc = anchor[0, 0]
-                                    anc_n = norm[0, 0]
-                                    d_par = (delta * anc).sum() / anc_n * anc
-                                    perp_frac = torch.linalg.vector_norm(
-                                        delta - d_par,
-                                    ).item() / max(eps, d_norm)
-                                    rec = {
-                                        "step": step_idx,
-                                        "branch": branch_idx,
-                                        "pass": pass_idx,
-                                        "res": res_rel,
-                                        "rel_step": rel_step,
-                                        "cos_state": cos_state,
-                                        "perp_frac": perp_frac,
-                                        "cos_vel": float("nan"),
-                                        "vel_ratio": float("nan"),
-                                        "aa_k": int(aa_k_t.item())
-                                        if aa_k_t is not None
-                                        else 0,
-                                        "aa_jump": aa_jump_t.item()
-                                        if aa_jump_t is not None
-                                        else 0.0,
-                                        "aa_clamped": bool(aa_clamped_t.item())
-                                        if aa_clamped_t is not None
-                                        else False,
-                                    }
-                                    if prev_delta is not None:
-                                        pd_norm = (
-                                            prev_delta.norm().clamp_min_(eps).item()
-                                        )
-                                        rec["cos_vel"] = F.cosine_similarity(
-                                            delta[None],
-                                            prev_delta[None],
-                                        ).item()
-                                        rec["vel_ratio"] = d_norm / pd_norm
-                                    records.append(rec)
-                                    prev_delta = delta
+                                update_records(
+                                    step_idx=step_idx,
+                                    branch_idx=branch_idx,
+                                    pass_idx=pass_idx,
+                                    x_in=x_in,
+                                    g=g,
+                                    aa_result=aa_result,
+                                )
+                                del aa_result
                                 prev_g = g
 
                 model_prefetch.prefetch_queue_pop(
@@ -471,7 +525,7 @@ class _AceBranch:
                 )
                 self.head_input.copy_(lm.norm(x[:, -1:]))
         finally:
-            write = anchor = norm = None
+            x_master = write = anchor = norm = None
 
         return records
 
@@ -490,22 +544,17 @@ class ModelACEFlashLLM:
         eos_token: int | None = None,
         device: torch.device | str | None = None,
         enable_graphs: bool = True,
-        # 0 = off, 1 = Aitken/secant, 2..5 = AA(m)
         aa_memory: int = 0,
-        # 1.0 = full AA, <1 = damped, >1 = over-relaxed
         aa_beta: float = 1.0,
-        # first core pass index where AA can fire (>= 2)
         aa_start: int = 2,
-        # scale-invariant Tikhonov regularization
         aa_reg: float = 1e-6,
-        # max jump ratio relative to ||f|| (0 = off)
         aa_safeguard: float = 5.0,
-        # clear history if ||f|| grows by > ratio (0 = off)
         aa_restart_ratio: float = 2.0,
         # apply AA jump after last core pass before coda
         aa_apply_final: bool = True,
         # also accelerate CFG negative branch
         aa_negative: bool = True,
+        aa_fp32_master: bool = True,
         # 0 = off; e.g. 25 = trace every 25th decode token
         trace_interval: int = 0,
         # cap how many tokens get logged per generation
@@ -526,14 +575,17 @@ class ModelACEFlashLLM:
             else int(loop_depth_negative)
         )
         self.enable_graphs = enable_graphs
-        self.aa_memory = max(0, int(aa_memory))
-        self.aa_beta = float(aa_beta)
-        self.aa_start = max(2, int(aa_start))
-        self.aa_reg = max(0.0, float(aa_reg))
-        self.aa_safeguard = max(0.0, float(aa_safeguard))
-        self.aa_restart_ratio = max(0.0, float(aa_restart_ratio))
-        self.aa_apply_final = bool(aa_apply_final)
+        self.aa = AndersonAcceleration(
+            memory=max(0, int(aa_memory)),
+            beta=float(aa_beta),
+            start=max(2, int(aa_start)),
+            reg=max(0.0, float(aa_reg)),
+            safeguard=max(0.0, float(aa_safeguard)),
+            restart_ratio=max(0.0, float(aa_restart_ratio)),
+            apply_final=bool(aa_apply_final),
+        )
         self.aa_negative = bool(aa_negative)
+        self.aa_fp32_master = bool(aa_fp32_master)
         self.trace_interval = max(0, int(trace_interval))
         self.trace_max_steps = max(0, int(trace_max_steps))
         self.trace_log = trace_log
@@ -727,20 +779,15 @@ class ModelACEFlashLLM:
                     and len(self.branches[0].layers) > 24  # need >= 2 core passes
                 )
                 for bidx, branch in enumerate(self.branches):
-                    branch_aa = self.aa_memory > 0 and (bidx == 0 or self.aa_negative)
+                    branch_aa = self.aa.memory > 0 and (bidx == 0 or self.aa_negative)
                     if do_trace or branch_aa:
                         recs = branch.decode_custom(
                             token_id,
                             step_idx=decode_step,
                             branch_idx=bidx,
                             trace=do_trace,
-                            aa_memory=self.aa_memory if branch_aa else 0,
-                            aa_beta=self.aa_beta,
-                            aa_start=self.aa_start,
-                            aa_reg=self.aa_reg,
-                            aa_safeguard=self.aa_safeguard,
-                            aa_restart_ratio=self.aa_restart_ratio,
-                            aa_apply_final=self.aa_apply_final,
+                            aa=self.aa if branch_aa else DEFAULT_ANDERSON_ACCELERATION,
+                            fp32_master=self.aa_fp32_master,
                         )
                         if do_trace:
                             self.loop_traces.extend(recs)
@@ -841,7 +888,11 @@ class ACEFlashLLMSampling(llm.LLMSampling):
                 )
                 if output_tokens is None:
                     output_tokens = [[] for _ in range(out_batch_size)]
-                tokens = state.filter_and_sample(output_tokens, logits)
+                tokens = state.filter_and_sample(
+                    past_ids=output_tokens,
+                    logits=logits,
+                    step=step,
+                )
                 tokens = self.token_output(
                     step=step,
                     tokens=tokens,
