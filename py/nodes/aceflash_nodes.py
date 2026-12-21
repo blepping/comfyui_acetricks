@@ -261,8 +261,24 @@ use_abc: false<|im_end|>
             raise ValueError("Bad output mode")
         sampling_params = params.get("sampling_parameters", {})
         loop_depth = int(params.pop("loops", 2))
-        loop_depth_negative = int(params.pop("loops_negative", None))
+        loop_depth_negative = params.pop("loops_negative", loop_depth)
         stage = params.pop("stage", "music")
+        model_params = params.pop("model_params", None)
+        if model_params is not None and not isinstance(model_params, dict):
+            raise TypeError("Bad type for model_params block, must be a dict")
+        override_dtype = None
+        if model_params is None:
+            model_params = {}
+        else:
+            override_dtype = model_params.pop("override_dtype", None)
+            if isinstance(override_dtype, str):
+                override_dtype = {
+                    "float32": torch.float32,
+                    "float16": torch.float16,
+                    "bfloat16": torch.bfloat16,
+                }.get(override_dtype.strip().lower())
+            else:
+                override_dtype = None
         guide_config = (
             None
             if not tokenizer_topk
@@ -289,6 +305,8 @@ use_abc: false<|im_end|>
         hidden_cfg_cond = True
         hidden_cfg_scale = 1.0
         cfg_scale = sampling_params.get("cfg_scale", 1.0)
+        if cfg_scale != 1 and llm_prompt_negative == "":
+            llm_prompt_negative = None
         if not hidden_cfg_cond and cfg_scale == 1:
             raise ValueError(
                 "Disabling hidden_cfg_cond with cfg_scale==1 doesn't make sense",
@@ -310,23 +328,30 @@ use_abc: false<|im_end|>
         else:
             tokens_neg = None
         clip_metadata = {
+            # FIXME: This probably isn't doing anything.
             "cfg_scale": 2.0 if using_cfg else 1.0,
             "max_tokens": maximum_tokens,
             "prefix": [(t, 1.0) for t in tokens],
         }
         clip.load_model(clip_metadata)
         csm = clip.cond_stage_model
-        csm.set_clip_options({"execution_device": clip.patcher.load_device})
+        csm.set_clip_options(
+            {
+                "execution_device": clip.patcher.load_device,
+                "execution_dtype": override_dtype,
+            },
+        )
+        model_params |= {
+            "override_dtype": override_dtype,
+            "stage": stage,
+            "loop_depth": loop_depth,
+            "loop_depth_negative": loop_depth_negative,
+        }
         llm_sampler = ACEFlashLLMSampling(
             verbose_interval=verbose_interval,
             tokenizer=tokenizer,
             model=csm,
-            llm_class=partial(
-                ModelACEFlashLLM,
-                stage=stage,
-                loop_depth=loop_depth,
-                loop_depth_negative=loop_depth_negative,
-            ),
+            llm_class=partial(ModelACEFlashLLM, **model_params),
             state_class=partial(
                 ACEFlashLLMSamplingState,
                 tokenizer_guide=tokenizer_guide,
