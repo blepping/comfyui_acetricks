@@ -573,7 +573,12 @@ class LLMSamplingState:
             lp_list.append(transformers.MinPLogitsWarper(min_p=self.min_p))
         return lp_list
 
-    def sample(self, logits: torch.Tensor) -> list[int]:
+    def sample(
+        self,
+        logits: torch.Tensor,
+        *,
+        step: int,  # noqa: ARG002
+    ) -> list[int]:
         logits = logits.to(dtype=self.sampling_dtype)
         logits = logits.nan_to_num(nan=-math.inf)
         if self.temperature <= 0:
@@ -588,19 +593,20 @@ class LLMSamplingState:
 
     def filter_and_sample(
         self,
-        past_ids: torch.LongTensor | tuple | list,
+        *,
+        past_ids: torch.LongTensor | Sequence[int],
         logits: torch.Tensor,
+        step: int,
     ) -> list[int]:
         logits = logits.to(dtype=self.sampling_dtype)
         if not isinstance(past_ids, torch.Tensor):
             past_ids = torch.tensor(
-                [list(ptids) for ptids in past_ids],
+                tuple(tuple(ptids) for ptids in past_ids),
                 device=logits.device,
                 dtype=torch.int64,
             )
-        # tqdm.write(f"** SHAPES: {past_ids.shape}, {logits.shape}")
         logits = self.logits_processors(past_ids, logits)
-        return self.sample(logits)
+        return self.sample(logits, step=step)
 
 
 class CustomNoiseLLMSamplingState(LLMSamplingState):
@@ -621,6 +627,8 @@ class CustomNoiseLLMSamplingState(LLMSamplingState):
         custom_noise_blend_mode = kwargs.pop("custom_noise_blend_mode", "inject")
         custom_noise_blend = kwargs.pop("custom_noise_blend", 1.0)
         custom_noise_blend_tiers = kwargs.pop("custom_noise_blend_tiers", 0)
+        custom_noise_start_step = kwargs.pop("custom_noise_start_step", 0)
+        custom_noise_end_step = kwargs.pop("custom_noise_end_step", 1 << 48)
         super().__init__(*args, **kwargs)
         self.custom_noise = custom_noise
         if custom_noise is None:
@@ -637,6 +645,8 @@ class CustomNoiseLLMSamplingState(LLMSamplingState):
         self.custom_noise_topk_temperature_rescaling = (
             custom_noise_topk_temperature_rescaling
         )
+        self.custom_noise_start_step = custom_noise_start_step
+        self.custom_noise_end_step = custom_noise_end_step
         self.dynamic_noise_power = dynamic_noise_power
         if custom_noise_blend_mode != "inject" and custom_noise_blend_tiers > 0:
             self.custom_noise_blend_function = TieredBlendWrapper(
@@ -706,13 +716,15 @@ class CustomNoiseLLMSamplingState(LLMSamplingState):
             noise.nan_to_num_(*ntn_args).reshape(noise_shape),
             self.custom_noise_blend,
         ).reshape(logits.shape)
-        invalid_mask = ~result.isfinite()
-        result = torch.where(invalid_mask, logits, result)
-        return result
+        return torch.where(result.isfinite(), result, logits)
 
-    def sample(self, logits: torch.Tensor) -> list[int]:
-        if self.temperature <= 0 or self.custom_noise is None:
-            return super().sample(logits)
+    def sample(self, logits: torch.Tensor, *, step: int) -> list[int]:
+        if (
+            self.temperature <= 0
+            or self.custom_noise is None
+            or not (self.custom_noise_start_step <= step <= self.custom_noise_end_step)
+        ):
+            return super().sample(logits, step=step)
         if logits.dtype not in {torch.float32, torch.float64}:
             logits = logits.to(dtype=torch.float32)
         logits = logits.nan_to_num(nan=-math.inf)
@@ -980,7 +992,11 @@ class BaseLLMSampling:
                 )
                 if output_tokens is None:
                     output_tokens = [[] for _ in range(out_batch_size)]
-                tokens = state.filter_and_sample(output_tokens, logits)
+                tokens = state.filter_and_sample(
+                    past_ids=output_tokens,
+                    logits=logits,
+                    step=step,
+                )
                 tokens = self.token_output(
                     step=step,
                     tokens=tokens,
@@ -989,7 +1005,11 @@ class BaseLLMSampling:
                 if not any(tid != eos_tid for tid in tokens):
                     break
                 if len(output_tokens) == len(tokens):
-                    for new_token, tokens_batch in zip(tokens, output_tokens):
+                    for new_token, tokens_batch in zip(
+                        tokens,
+                        output_tokens,
+                        strict=True,
+                    ):
                         tokens_batch.append(new_token)
                 else:
                     errstr = f"Output token batch size changed on step {step}, was {len(output_tokens)} but sampled {len(tokens)} id(s)!"
