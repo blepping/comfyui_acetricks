@@ -412,13 +412,11 @@ class _AceBranch:
                         )
                         anchor = write.float()
                         norm = anchor.square().sum(-1, keepdim=True).clamp_min_(eps)
-                    value = (src * ops.cast_to_input(lm.decay, x, copy=False)).float()
+                    value = (src * ops.cast_to_input(lm.decay, src, copy=False)).float()
+                    temp = [anchor * (value * anchor).sum(-1, keepdim=True).div_(norm)]
                     torch.add(
-                        (
-                            value
-                            - (value * anchor).sum(-1, keepdim=True) / norm * anchor
-                        ).to(dtype=dtype),
                         write,
+                        torch.sub(value, temp[0], out=temp.pop()).to(dtype=dtype),
                         out=x,
                     )
 

@@ -190,14 +190,15 @@ class ForbidPrefixLogitsProcessor(transformers.LogitsProcessor):
 class CFGExtLogitsProcessor(transformers.LogitsProcessor):
     @staticmethod
     def simple_cfg(
-        cond: torch.Tensor,
         uncond: torch.Tensor,
+        cond: torch.Tensor,
         scale: float = 1.0,
     ) -> torch.Tensor:
         if scale == 1.0:
             return cond.clone()
         if scale == 0.0:
             return uncond.clone()
+        return uncond.lerp(cond, scale)
         return (cond - uncond).mul_(scale).add_(uncond)
 
     @staticmethod
@@ -380,18 +381,19 @@ class CFGExtLogitsProcessor(transformers.LogitsProcessor):
         else:
             plausibility_mask = None
         cond, uncond = self._to_guidance_space(cond, uncond)
-        if self.blend_strategy in ("diff", None):
-            blend_b = cond - uncond
-            if self.blend_strategy is None:
-                blend_b += cond
-                blend = blend - 1.0
+        if self.blend_strategy in (None, "wrong"):
+            blend_a, blend_b = uncond, cond
+            if self.blend_strategy == "wrong":
+                blend = 3.0 - blend
+        elif self.blend_strategy == "diff":
+            blend_a, blend_b = cond, cond - uncond
         elif self.blend_strategy == "cfg":
-            blend_b = self.simple_cfg(uncond, cond, self.guidance_scale)
+            blend_a, blend_b = cond, self.simple_cfg(uncond, cond, self.guidance_scale)
             blend = 1.0
         else:
             raise ValueError("Unhandled blend strategy")
         result[mask] = self.blend_function(
-            cond.reshape(fake_shape),
+            blend_a.reshape(fake_shape),
             blend_b.reshape(fake_shape),
             blend,
         ).reshape(cond_orig.shape)[mask]

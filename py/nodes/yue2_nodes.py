@@ -208,8 +208,9 @@ sampling_parameters:
     cfg_scale: 1.0
     # If set, can use blend modes from ComfyUI-bleh
     cfg_blend_mode: null
-    # One of diff, cfg or null. diff blends the CFG difference into cond,
+    # One of diff, cfg, null or wrong. diff blends the CFG difference into cond,
     # cfg does the normal CFG blend and then blends the result with cond.
+    # wrong mode reproduces the legacy incorrect behavior (effectively 3.0 - cfg_scale).
     cfg_blend_strategy: null
     # Can be null, probs or logprobs.
     cfg_guidance_space: null
