@@ -12,6 +12,7 @@ from ..llm import LLMSampling, get_token_idxs
 from ..llm_aceflash import (
     ACEFlashLLMSampling,
     ACEFlashLLMSamplingState,
+    AndersonAcceleration,
     ModelACEFlashLLM,
     aceflash,
 )
@@ -270,6 +271,8 @@ use_abc: false<|im_end|>
         override_dtype = None
         if model_params is None:
             model_params = {}
+            aa_param = {}
+            aa_negative_param = {}
         else:
             override_dtype = model_params.pop("override_dtype", None)
             if isinstance(override_dtype, str):
@@ -280,6 +283,16 @@ use_abc: false<|im_end|>
                 }.get(override_dtype.strip().lower())
             else:
                 override_dtype = None
+            aa_param = model_params.pop("aa", {})
+            if not isinstance(aa_param, dict):
+                raise TypeError("model_params.aa key must be a YAML object if present")
+            aa_negative_param = model_params.pop("aa", {})
+            if not isinstance(aa_negative_param, dict):
+                raise TypeError(
+                    "model_params.aa_negative key must be a YAML object if present",
+                )
+        aa = AndersonAcceleration.build(**aa_param)
+        aa_negative = AndersonAcceleration.build(**aa_negative_param)
         guide_config = (
             None
             if not tokenizer_topk
@@ -347,6 +360,8 @@ use_abc: false<|im_end|>
             "stage": stage,
             "loop_depth": loop_depth,
             "loop_depth_negative": loop_depth_negative,
+            "aa": aa,
+            "aa_negative": aa_negative,
         }
         llm_sampler = ACEFlashLLMSampling(
             verbose_interval=verbose_interval,

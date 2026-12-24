@@ -47,6 +47,13 @@ class AndersonAcceleration(NamedTuple):
     restart_ratio: float = 2.0
     # apply AA jump after last core pass before coda
     apply_final: bool = True
+    fp32_master: bool = True
+
+    @classmethod
+    def build(cls, **kwargs: Any) -> Self:
+        fs = frozenset(cls._fields)
+        kwargs = {k: v for k, v in kwargs.items() if k in fs}
+        return cls(**kwargs)
 
     # Mutates history and history item tensors in-place.
     def update_history(
@@ -262,7 +269,6 @@ class _AceBranch:
         step_idx: int,
         branch_idx: int,
         trace: bool = False,
-        fp32_master: bool = False,
     ) -> list[dict[str, float]]:
         lm = self.lm
         caches = self.cache.caches
@@ -490,7 +496,10 @@ class _AceBranch:
                                         x.copy_(
                                             aa_result.x_next.to(dtype=dtype).view_as(x),  # ty: ignore[missing-union-attribute]
                                         )
-                                        if fp32_master and aa_result.x_next is not None:
+                                        if (
+                                            aa.fp32_master
+                                            and aa_result.x_next is not None
+                                        ):
                                             x_in = aa_result.x_next
                                             x_master = x_in.view_as(x)
                                         else:
@@ -542,17 +551,8 @@ class ModelACEFlashLLM:
         eos_token: int | None = None,
         device: torch.device | str | None = None,
         enable_graphs: bool = True,
-        aa_memory: int = 0,
-        aa_beta: float = 1.0,
-        aa_start: int = 2,
-        aa_reg: float = 1e-6,
-        aa_safeguard: float = 5.0,
-        aa_restart_ratio: float = 2.0,
-        # apply AA jump after last core pass before coda
-        aa_apply_final: bool = True,
-        # also accelerate CFG negative branch
-        aa_negative: bool = True,
-        aa_fp32_master: bool = True,
+        aa: AndersonAcceleration | None = None,
+        aa_negative: AndersonAcceleration | None = None,
         # 0 = off; e.g. 25 = trace every 25th decode token
         trace_interval: int = 0,
         # cap how many tokens get logged per generation
@@ -573,17 +573,8 @@ class ModelACEFlashLLM:
             else int(loop_depth_negative)
         )
         self.enable_graphs = enable_graphs
-        self.aa = AndersonAcceleration(
-            memory=max(0, int(aa_memory)),
-            beta=float(aa_beta),
-            start=max(2, int(aa_start)),
-            reg=max(0.0, float(aa_reg)),
-            safeguard=max(0.0, float(aa_safeguard)),
-            restart_ratio=max(0.0, float(aa_restart_ratio)),
-            apply_final=bool(aa_apply_final),
-        )
-        self.aa_negative = bool(aa_negative)
-        self.aa_fp32_master = bool(aa_fp32_master)
+        self.aa = aa
+        self.aa_negative = aa_negative
         self.trace_interval = max(0, int(trace_interval))
         self.trace_max_steps = max(0, int(trace_max_steps))
         self.trace_log = trace_log
@@ -758,6 +749,7 @@ class ModelACEFlashLLM:
         )
         self.loop_traces = []
         self._traced_steps = 0
+        branch_aas = {0: self.aa, 1: self.aa_negative}
         decode_step = 0
         try:
             while True:
@@ -777,15 +769,14 @@ class ModelACEFlashLLM:
                     and len(self.branches[0].layers) > 24  # need >= 2 core passes
                 )
                 for bidx, branch in enumerate(self.branches):
-                    branch_aa = self.aa.memory > 0 and (bidx == 0 or self.aa_negative)
-                    if do_trace or branch_aa:
+                    branch_aa = branch_aas.get(bidx) or DEFAULT_ANDERSON_ACCELERATION
+                    if do_trace or branch_aa.memory > 0:
                         recs = branch.decode_custom(
                             token_id,
                             step_idx=decode_step,
                             branch_idx=bidx,
                             trace=do_trace,
-                            aa=self.aa if branch_aa else DEFAULT_ANDERSON_ACCELERATION,
-                            fp32_master=self.aa_fp32_master,
+                            aa=branch_aa,
                         )
                         if do_trace:
                             self.loop_traces.extend(recs)
