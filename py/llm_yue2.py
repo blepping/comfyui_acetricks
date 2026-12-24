@@ -52,11 +52,53 @@ class ModelYuE2LLM:
         self.attention_mask = None
         self.logits = None
 
+    # Referenced from ComfyUI.
+    def prefill(
+        self,
+        ids: Sequence[Sequence[int]],
+        *,
+        capacity: int | None = None,
+        raw_result: bool = False,
+    ) -> tuple:
+        if not isinstance(ids, (tuple, list)):
+            ids = tuple(tuple(i) for i in ids)
+        if not ids or any(not i for i in ids):
+            raise ValueError("ids list or entry is empty")
+        prefix_lengths = tuple(map(len, ids))
+        max_prefix_len = max(prefix_lengths)
+        need_mask = any(pl != max_prefix_len for pl in prefix_lengths)
+        if capacity is None:
+            capacity = max_prefix_len
+        batch = len(ids)
+        tt = torch.zeros((batch, max_prefix_len), device=self.device, dtype=torch.int64)
+        if need_mask:
+            mask = tt.new_ones((batch, capacity))
+            for bidx, plen in enumerate(prefix_lengths):
+                mask[bidx, : max_prefix_len - plen] = 0
+            attention_mask = mask[:, :max_prefix_len]
+            position_ids = attention_mask.cumsum(-1).sub_(1).relu_()
+        else:
+            attention_mask = mask = position_ids = None
+        for bidx, plen in enumerate(prefix_lengths):
+            tt[bidx, -plen:] = tt.new_tensor(ids[bidx])
+        lm = self.model.model
+        kv_cache = lm.init_kv_cache(batch, capacity, self.device, self.dtype)
+        output = lm(
+            tt,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=kv_cache,
+            dtype=self.dtype,
+        )
+        if raw_result:
+            return *output, mask
+        return lm.lm_head(output[0][:, -1]), output[2], mask
+
     def prepare(
         self,
         ids: Sequence[Sequence[int]],
         *,
-        min_tokens: int = 1,
+        min_tokens: int = 1,  # noqa: ARG002
         max_tokens: int = 32767,
         reset_state: bool = True,
     ) -> None:
@@ -68,10 +110,9 @@ class ModelYuE2LLM:
         self.prefixes = prefixes
         max_pfx = max(len(pfx) for pfx in prefixes)
         self.max_prefix = max_pfx
-        logits, kv_cache, mask = self.model._prefill(
+        logits, kv_cache, mask = self.prefill(
             prefixes,
-            max_pfx + max_tokens,
-            self.dtype,
+            capacity=max_pfx + max_tokens,
         )
         self.attention_mask = mask
         self.kv_cache = kv_cache
