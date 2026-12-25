@@ -1,8 +1,18 @@
-from collections.abc import Callable
-from typing import Any, NamedTuple
+import math
+from collections.abc import Callable, Sequence
+from enum import Enum
+from typing import Any, NamedTuple, Self
 
 import torch
 import torch.nn.functional as F  # noqa: N812
+
+
+class Blenum(Enum):
+    @classmethod
+    def build(cls, val: Any) -> Self:
+        if not isinstance(val, (str, cls)):
+            raise TypeError("Bad input type")
+        return getattr(cls, val.strip().upper()) if isinstance(val, str) else val
 
 
 def normalize_to_scale(latent, target_min, target_max, *, dim=(-3, -2, -1)):
@@ -31,6 +41,32 @@ def nanstd(
     ).sqrt_()
 
 
+def sigmoid(value: float) -> float:
+    subzero = value < 0
+    z = math.exp(float(value if subzero else -value))
+    return (z if subzero else 1.0) / (1.0 + z)
+
+
+if hasattr(math, "fma"):
+    fma = math.fma
+else:
+
+    def fma(x: float, y: float, z: float) -> float:
+        return (x * y) + z
+
+
+def lerp(a: float, b: float, t: float) -> float:
+    if t == 0:
+        return a
+    if t == 1:
+        return b
+    return fma(b - a, t, a)
+
+
+def smoothstep(value: float, *, x: float = 2.0, y: float = 3.0) -> float:
+    return fma(value**y, x, value**x * -y)
+
+
 def fixup_waveform(
     waveform: torch.Tensor,
     *,
@@ -47,6 +83,71 @@ def fixup_waveform(
     if ensure_stereo and waveform.shape[1] == 1:
         waveform = waveform.repeat(1, 2, 1)
     return waveform
+
+
+def parse_audio_codes(
+    audio_codes: str | Sequence[int] | None,
+    *,
+    codebook_size: int = 64000,
+) -> tuple[int, ...]:
+    if audio_codes is None:
+        return ()
+    if isinstance(audio_codes, str):
+        audio_codes = audio_codes.strip()
+        try:
+            start_idx = audio_codes.index("<|audio_code_")
+        except ValueError:
+            start_idx = None
+        if start_idx is not None:
+            audio_codes = audio_codes[start_idx:]
+            try:
+                end_idx = audio_codes.rindex("<|audio_code_")
+                end_idx = audio_codes[end_idx:].index("|>") + end_idx + 1
+            except ValueError:
+                end_idx = None
+            if end_idx is not None:
+                audio_codes = audio_codes[:end_idx]
+            cs = tuple(
+                ac.rsplit("_", 1)[-1].strip()
+                for ac in audio_codes.split("|")
+                if ac.startswith("audio_code_")
+            )
+        else:
+            cs = tuple(ac.strip() for ac in audio_codes.split(","))
+        if not all(ac.isdigit() for ac in cs if ac):
+            raise ValueError(
+                "When specified as a string, codes must be comma separated integer values or a sequence of <|audio_code_123|> tokens",
+            )
+        audio_codes = tuple(int(ac) for ac in cs if ac)
+    else:
+        audio_codes = tuple(audio_codes)
+    if not all(
+        isinstance(ac, int) and (codebook_size < 1 or (0 <= ac < codebook_size))
+        for ac in audio_codes
+    ):
+        errstr = f"Audio codes must parse to integer values >= 0 and < {codebook_size} (if {codebook_size} is non-zero)."
+        raise ValueError(errstr)
+    return audio_codes
+
+
+def audio_codes_to_string(
+    audio_codes: Sequence[int],
+    *,
+    output_mode: str = "tokens",
+) -> str:
+    audio_codes = tuple(audio_codes)
+    codes_gen = (
+        (f"<|audio_code_{c}|>" for c in audio_codes)
+        if output_mode == "tokens"
+        else (str(c) for c in audio_codes)
+    )
+    delim = (
+        ""
+        if output_mode == "tokens"
+        else (" " if output_mode == "integers_spacesep" else ", ")
+    )
+    result = delim.join(codes_gen)
+    return f"[{result}]" if output_mode == "json" else result
 
 
 class TieredBlendWrapper:

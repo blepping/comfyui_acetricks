@@ -2,16 +2,11 @@ from functools import partial
 
 import yaml
 
-from ..llm import Ace15LLMSampling, ACE15LLMSamplingState
+from ..llm import ACE15LLMSamplingState, LLMSampling
+from ._types import IO, OCSNoiseType, SonarCustomNoiseType, schema
 
 
-class Ace15LLMInferenceNode:
-    DESCRIPTION = "Node for LLM inference with ACE 1.5's Qwen models. WARNING: In development, will likely be changed."
-    FUNCTION = "go"
-    CATEGORY = "audio/acetricks"
-    RETURN_TYPES = ("STRING",)
-    OUTPUT_IS_LIST = (True,)
-
+class Ace15LLMInferenceNode(IO.ComfyNode):
     _DEFAULT_YAML = """
 # Does logit sampling/manipulation in float64. Not much of a performance cost generally.
 sampling_dtype: float64
@@ -27,8 +22,9 @@ sampling_parameters:
     cfg_scale: 2.0
     # If set, can use blend modes from ComfyUI-bleh
     cfg_blend_mode: null
-    # One of diff, cfg or null. diff blends the CFG difference into cond,
+    # One of diff, cfg, null or wrong. diff blends the CFG difference into cond,
     # cfg does the normal CFG blend and then blends the result with cond.
+    # wrong mode reproduces the legacy incorrect behavior (effectively 3.0 - cfg_scale).
     cfg_blend_strategy: null
     # Can be null, probs or logprobs.
     cfg_guidance_space: null
@@ -60,7 +56,7 @@ sampling_parameters:
     repetition_penalty: 0.0
     # Windows count from the beginning if positive, or the end if negative.
     # I.E. -128 means consider at most the last 128 tokens.
-    repetetion_penalty_window: null
+    repetition_penalty_window: null
     # N-grams - sequences of however many tokens.
     no_repeat_ngram_size: 0
     no_repeat_ngram_penalty: -.inf
@@ -98,74 +94,57 @@ sampling_parameters:
 """
 
     @classmethod
-    def INPUT_TYPES(cls) -> dict:
-        return {
-            "required": {
-                "clip": ("CLIP",),
-                "minimum_tokens": ("INT", {"default": 1, "min": 1, "max": 32767}),
-                "maximum_tokens": ("INT", {"default": 2048, "min": 1, "max": 32767}),
-                "add_ace15_tokens": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": "When enabled, will add ACE 1.5's audio code tokens to the vocabulary.",
-                    },
+    def define_schema(cls) -> IO.Schema:
+        return schema(
+            node_id="ACE15LLMInference",
+            description="Node for LLM inference with ACE 1.5's Qwen models. WARNING: In development, will likely be changed.",
+            inputs=[
+                IO.Clip.Input("clip"),
+                IO.Int.Input("minimum_tokens", default=1, min=1, max=32767),
+                IO.Int.Input("maximum_tokens", default=2048, min=1, max=32767),
+                IO.Boolean.Input(
+                    "add_ace15_tokens",
+                    default=True,
+                    tooltip="When enabled, will add ACE 1.5's audio code tokens to the vocabulary.",
                 ),
-                "verbose_interval": (
-                    "INT",
-                    {
-                        "default": 0,
-                        "min": 0,
-                        "max": 999999,
-                        "tooltip": "When set to a value over 0, will dump the current LLM output to the console at that token interval.",
-                    },
+                IO.Int.Input(
+                    "verbose_interval",
+                    default=0,
+                    min=0,
+                    tooltip="When set to a value over 0, will dump the current LLM output to the console at that token interval.",
                 ),
-                "llm_prompt": (
-                    "STRING",
-                    {
-                        "default": cls._DEFAULT_PROMPT,
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                    },
+                IO.String.Input(
+                    "llm_prompt",
+                    default=cls._DEFAULT_PROMPT,
+                    multiline=True,
+                    dynamic_prompts=False,
                 ),
-                "yaml_params": (
-                    "STRING",
-                    {
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "default": cls._DEFAULT_YAML,
-                        "tooltip": "Parameters that affect sampling, in YAML format.",
-                    },
+                IO.String.Input(
+                    "yaml_params",
+                    default=cls._DEFAULT_YAML,
+                    multiline=True,
+                    dynamic_prompts=False,
+                    tooltip="Parameters that affect sampling, in YAML format.",
                 ),
-            },
-            "optional": {
-                "llm_prompt_negative": (
-                    "STRING",
-                    {
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "tooltip": "Only has an effect when cfg_scale is set to a value other than 1.0.",
-                    },
+                IO.String.Input(
+                    "llm_prompt_negative",
+                    multiline=True,
+                    dynamic_prompts=False,
+                    tooltip="Only has an effect when cfg_scale is set to a value other than 1.0.",
+                    optional=True,
                 ),
-                "custom_noise": (
-                    ("SONAR_CUSTOM_NOISE,OCS_CUSTOM_NOISE"),
-                    {
-                        "tooltip": "Optional custom noise input for temperature sampling. Can take custom noise inputs from my ComfyUI-Sonar and comfyui_overly_complicated_sampling node packs. Note: You will probably want to use a noise factor around 0.4 to 0.6 and also make sure that the noise is normalized. This will not work well with noise samplers that care about the sigma.",
-                    },
+                IO.MultiType.Input(
+                    "custom_noise",
+                    types=[SonarCustomNoiseType, OCSNoiseType],
+                    tooltip="Optional custom noise input for temperature sampling. Can take custom noise inputs from my ComfyUI-Sonar and comfyui_overly_complicated_sampling node packs. Note: You will probably want to use a noise factor around 0.4 to 0.6 and also make sure that the noise is normalized. This will not work well with noise samplers that care about the sigma.",
+                    optional=True,
                 ),
-                "forbid_prefix": (
-                    "STRING",
-                    {
-                        "dynamicPrompts": False,
-                        "multiline": True,
-                        "tooltip": "Prevents the output from starting with these tokens if connected. For example, if we have tokens 'A B C' here then the model can't generate 'A B C whatever' or 'X B C whatever', however it could generate 'X A B C whatever'. In other words, it bans the token from existing in that slot.",
-                    },
-                ),
-            },
-        }
+            ],
+            outputs=[IO.String.Output(is_output_list=True)],
+        )
 
     @classmethod
-    def go(
+    def execute(
         cls,
         *,
         clip: object,
@@ -178,7 +157,7 @@ sampling_parameters:
         llm_prompt_negative: str | None = None,
         custom_noise: object | None = None,
         forbid_prefix: str | None = None,
-    ) -> tuple:
+    ) -> IO.NodeOutput:
         params = yaml.safe_load(yaml_params)
         if not isinstance(params, dict):
             raise TypeError("yaml_params must be a YAML object")
@@ -215,7 +194,7 @@ sampling_parameters:
         else:
             tokens_neg = None
         clip_metadata = {
-            "lm_prompt": list((t, 1.0) for t in tokens),
+            "lm_prompt": [(t, 1.0) for t in tokens],
             "lm_metadata": {"min_tokens": minimum_tokens},
         }
         csm = clip.cond_stage_model
@@ -241,7 +220,7 @@ sampling_parameters:
             raise ValueError(
                 "Couldn't determine EOS token id. You may be using an unsupported model.",
             )
-        llm_sampler = Ace15LLMSampling(
+        llm_sampler = LLMSampling(
             verbose_interval=verbose_interval,
             tokenizer=tokenizer,
             model=model,
@@ -260,4 +239,4 @@ sampling_parameters:
             max_tokens=maximum_tokens,
         )
         decoded_outputs = [tokenizer.decode(out_tids) for out_tids in output_tokens]
-        return (decoded_outputs,)
+        return IO.NodeOutput(decoded_outputs)
